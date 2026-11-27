@@ -208,3 +208,231 @@ fn incidental_json_is_ignored_and_a_malformed_export_keeps_its_row() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn index_reads_opencode_v2_export_and_direct_sqlite_database() {
+    let root = scratch();
+    let project_dir = root.join("trap");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    // 1. OpenCode v2 export JSON (info.location.directory + type/text/content)
+    let export_home = root.join("opencode-v2-exports");
+    fs::create_dir_all(&export_home).unwrap();
+    let v2_export = serde_json::json!({
+        "info": {
+            "id": "ses_v2export0000000000000001",
+            "title": "Clay buoy v6 enclosure",
+            "location": { "directory": project_dir.display().to_string() },
+            "time": { "created": 1795729044236_i64, "updated": 1795743016687_i64 }
+        },
+        "messages": [
+            {
+                "type": "user",
+                "metadata": { "displayText": "redesign v6 case with hex airflow" },
+                "text": ""
+            },
+            {
+                "type": "assistant",
+                "content": [
+                    { "type": "reasoning", "text": "PRIVATE_REASONING_CANARY" },
+                    { "type": "tool", "name": "edit", "state": { "input": { "path": "TOOL_CANARY" } } },
+                    { "type": "text", "text": "Built v6 fit draft with 15 right-side hex cells." }
+                ]
+            },
+            { "type": "idle", "outcome": "succeeded" }
+        ]
+    });
+    fs::write(
+        export_home.join("session-export-v2.json"),
+        serde_json::to_vec(&v2_export).unwrap(),
+    )
+    .unwrap();
+
+    let mut stdout = Vec::new();
+    run_with(
+        &[
+            "index".into(),
+            "--cwd".into(),
+            project_dir.display().to_string(),
+            "--database".into(),
+            root.join("v2-export.db").display().to_string(),
+            "--opencode-home".into(),
+            export_home.display().to_string(),
+            "--json".into(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let export_res: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(export_res["indexed"], 1);
+    let export_db = Connection::open(root.join("v2-export.db")).unwrap();
+    let search_text: String = export_db
+        .query_row("SELECT search_text FROM capsules", [], |row| row.get(0))
+        .unwrap();
+    assert!(search_text.contains("hex airflow"));
+    assert!(search_text.contains("15 right-side hex cells"));
+    assert!(!search_text.contains("PRIVATE_REASONING_CANARY"));
+    assert!(!search_text.contains("TOOL_CANARY"));
+
+    // 2. Direct opencode.db with session_v2 + session_message AND legacy session + message + part
+    let db_home = root.join("opencode-share");
+    fs::create_dir_all(&db_home).unwrap();
+    let oc_db_path = db_home.join("opencode.db");
+    let oc_db = Connection::open(&oc_db_path).unwrap();
+    oc_db
+        .execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                directory TEXT NOT NULL,
+                title TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                directory TEXT NOT NULL,
+                title TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    oc_db
+        .execute(
+            "INSERT INTO session_v2 VALUES ('ses_v2db_1', ?1, 'Clay buoy case redesign', 1795729044236, 1795743016687)",
+            [project_dir.display().to_string()],
+        )
+        .unwrap();
+    oc_db
+        .execute(
+            "INSERT INTO session_message VALUES ('m1', 'ses_v2db_1', 'user', 0, 1795729044236, 1795729044236, ?1)",
+            [serde_json::json!({"metadata": {"displayText": "redesign clay buoy v6 airflow"}}).to_string()],
+        )
+        .unwrap();
+    oc_db
+        .execute(
+            "INSERT INTO session_message VALUES ('m2', 'ses_v2db_1', 'assistant', 1, 1795730410924, 1795730417643, ?1)",
+            [serde_json::json!({"content": [{"type": "reasoning", "text": "REASONING_SKIP"}, {"type": "text", "text": "Here is the v6 right-side hex vent view."}]}).to_string()],
+        )
+        .unwrap();
+    oc_db
+        .execute(
+            "INSERT INTO session VALUES ('ses_v1db_1', ?1, 'Legacy v1 session', 1777156899458, 1777156921038)",
+            [project_dir.display().to_string()],
+        )
+        .unwrap();
+    oc_db
+        .execute(
+            "INSERT INTO message VALUES ('lm1', 'ses_v1db_1', 1777156899470, 1777156899470, ?1)",
+            [serde_json::json!({"role": "user"}).to_string()],
+        )
+        .unwrap();
+    oc_db
+        .execute(
+            "INSERT INTO part VALUES ('lp1', 'lm1', 'ses_v1db_1', 1777156899470, 1777156899470, ?1)",
+            [serde_json::json!({"type": "text", "text": "legacy opencode v1 turn"}).to_string()],
+        )
+        .unwrap();
+    drop(oc_db);
+
+    let index_db = root.join("opencode-db-index.db");
+    stdout.clear();
+    run_with(
+        &[
+            "index".into(),
+            "--cwd".into(),
+            project_dir.display().to_string(),
+            "--database".into(),
+            index_db.display().to_string(),
+            "--opencode-home".into(),
+            db_home.display().to_string(),
+            "--json".into(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let first_db: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(first_db["indexed"], 2);
+
+    // Second run must skip both unchanged sessions incrementally.
+    stdout.clear();
+    run_with(
+        &[
+            "index".into(),
+            "--cwd".into(),
+            project_dir.display().to_string(),
+            "--database".into(),
+            index_db.display().to_string(),
+            "--opencode-home".into(),
+            db_home.display().to_string(),
+            "--json".into(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let second_db: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(second_db["indexed"], 0);
+    assert_eq!(second_db["unchanged"], 2);
+
+    // Search + context pack reread directly from opencode.db.
+    stdout.clear();
+    run_with(
+        &[
+            "search".into(),
+            "right-side".into(),
+            "--cwd".into(),
+            project_dir.display().to_string(),
+            "--database".into(),
+            index_db.display().to_string(),
+            "--harness".into(),
+            "opencode".into(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let found = String::from_utf8_lossy(&stdout);
+    assert!(found.contains("Clay buoy case redesign"));
+
+    stdout.clear();
+    run_with(
+        &[
+            "context".into(),
+            "O1".into(),
+            "--cwd".into(),
+            project_dir.display().to_string(),
+            "--database".into(),
+            index_db.display().to_string(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let pack = String::from_utf8_lossy(&stdout);
+    assert!(
+        pack.contains("v6 right-side hex vent view") || pack.contains("legacy opencode v1 turn")
+    );
+    assert!(!pack.contains("REASONING_SKIP"));
+}

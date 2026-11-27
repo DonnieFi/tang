@@ -351,8 +351,14 @@ fn reread_native(row: &SessionRow) -> Option<Vec<ContextExcerpt>> {
         return None;
     }
     let turns = if path.is_file() {
-        let bytes = fs::read(path).ok()?;
-        visible_turns(&row.adapter, &row.source_id, path, &bytes)
+        if row.adapter == "openclaw" {
+            openclaw_turns(path, &row.source_id)
+        } else if row.adapter == "opencode" && is_sqlite_path(path) {
+            opencode_db_turns(path, &row.source_id)
+        } else {
+            let bytes = fs::read(path).ok()?;
+            visible_turns(&row.adapter, &row.source_id, path, &bytes)
+        }
     } else if path.is_dir() && row.adapter == "grok" {
         let updates = path.join("updates.jsonl");
         if is_symlink(&updates) || !updates.is_file() {
@@ -563,34 +569,80 @@ fn antigravity_turns(text: &str) -> Vec<(String, String)> {
     turns
 }
 
+fn is_sqlite_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("db" | "sqlite" | "sqlite3")
+    )
+}
+
 fn opencode_turns(text: &str) -> Vec<(String, String)> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
-    let Some(messages) = value.get("messages").and_then(Value::as_array) else {
+    crate::index_opencode::extract_export_turns(&value)
+}
+
+fn opencode_db_turns(path: &Path, source_id: &str) -> Vec<(String, String)> {
+    if is_symlink(path) {
+        return Vec::new();
+    }
+    let Some(native_id) = source_id.rsplit(':').next() else {
+        return Vec::new();
+    };
+    let Ok(connection) =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
         return Vec::new();
     };
     let mut turns = Vec::new();
-    for message in messages {
-        let role = match message
-            .get("info")
-            .and_then(|info| info.get("role"))
-            .and_then(Value::as_str)
-        {
-            Some("user") => "user",
-            Some("assistant") => "agent",
-            _ => continue,
-        };
-        let Some(parts) = message.get("parts").and_then(Value::as_array) else {
-            continue;
-        };
-        for part in parts {
-            if part.get("type").and_then(Value::as_str) != Some("text") {
-                continue;
+    if let Ok(mut statement) = connection.prepare(
+        "SELECT type, data FROM session_message
+         WHERE session_id = ?1 AND type IN ('user', 'assistant') AND data IS NOT NULL
+         ORDER BY seq",
+    ) {
+        if let Ok(rows) = statement.query_map([native_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (msg_type, raw) in rows.flatten() {
+                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                    crate::index_opencode::extract_v2_message_turns(&msg_type, &value, &mut turns);
+                }
             }
-            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                if !text.trim().is_empty() {
-                    turns.push((role.to_string(), text.to_string()));
+        }
+    }
+    if !turns.is_empty() {
+        return turns;
+    }
+    if let Ok(mut statement) = connection.prepare(
+        "SELECT m.data, p.data
+         FROM message AS m
+         JOIN part AS p ON p.message_id = m.id
+         WHERE m.session_id = ?1 AND m.data IS NOT NULL AND p.data IS NOT NULL
+         ORDER BY m.time_created, m.id, p.id",
+    ) {
+        if let Ok(rows) = statement.query_map([native_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (msg_raw, part_raw) in rows.flatten() {
+                let Ok(msg) = serde_json::from_str::<Value>(&msg_raw) else {
+                    continue;
+                };
+                let role = match msg.get("role").and_then(Value::as_str) {
+                    Some("user") => "user",
+                    Some("assistant") => "agent",
+                    _ => continue,
+                };
+                let Ok(part) = serde_json::from_str::<Value>(&part_raw) else {
+                    continue;
+                };
+                if part.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        turns.push((role.to_string(), text.to_string()));
+                    }
                 }
             }
         }
@@ -630,9 +682,10 @@ fn openclaw_turns(path: &Path, source_id: &str) -> Vec<(String, String)> {
     let Some(session_id) = session_id else {
         return Vec::new();
     };
-    let mut statement = match connection
-        .prepare("SELECT event_json FROM transcript_events WHERE session_id = ?1 ORDER BY seq")
-    {
+    let mut statement = match connection.prepare(
+        "SELECT event_json FROM transcript_events
+         WHERE session_id = ?1 AND event_json IS NOT NULL ORDER BY seq",
+    ) {
         Ok(statement) => statement,
         Err(_) => return Vec::new(),
     };

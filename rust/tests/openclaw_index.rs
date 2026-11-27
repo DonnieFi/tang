@@ -213,6 +213,24 @@ fn index_reads_openclaw_sqlite_then_recall_redacts_it() {
     assert_eq!(recall["result_count"], 1);
     assert_eq!(recall["results"][0]["harness"], "openclaw");
 
+    // Context pack reread must also skip NULL event_json rows cleanly.
+    stdout.clear();
+    run_with(
+        &[
+            "context".into(),
+            "W1".into(),
+            "--cwd".into(),
+            project_dir.display().to_string(),
+            "--database".into(),
+            root.join("index.db").display().to_string(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let context_pack = String::from_utf8_lossy(&stdout);
+    assert!(context_pack.contains("Tang uses short handles."));
+    assert!(!context_pack.contains("supersecretvalue"));
+
     let source = Connection::open(&database_path).unwrap();
     source
         .execute(
