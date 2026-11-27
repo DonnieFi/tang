@@ -125,11 +125,11 @@ fn strip_one_codex_or_openclaw(input: &str) -> Option<&str> {
             if let Some(close_idx) = lower.find("</instructions>") {
                 return Some(&input[close_idx + "</instructions>".len()..]);
             }
-            return Some("");
+            return None;
         }
         // Standalone legacy Codex header form: "# AGENTS.md instructions for <path>"
         if after_heading.starts_with(" for ") {
-            return Some("");
+            return Some(after_current_line(input));
         }
     }
 
@@ -148,7 +148,7 @@ fn strip_one_codex_or_openclaw(input: &str) -> Option<&str> {
         || lower.starts_with("conversation info (untrusted metadata):")
         || lower.starts_with("sender (untrusted metadata):")
     {
-        return Some(strip_fenced_metadata_block(input));
+        return strip_fenced_metadata_block(input);
     }
 
     // 5. OpenClaw runtime context block.
@@ -172,7 +172,7 @@ fn strip_one_codex_or_openclaw(input: &str) -> Option<&str> {
         {
             return Some(&input[next_idx + 1..]);
         }
-        return Some("");
+        return None;
     }
 
     // 6. OpenClaw assembled context block.
@@ -183,7 +183,7 @@ fn strip_one_codex_or_openclaw(input: &str) -> Option<&str> {
         if let Some(req_idx) = lower.find("\ncurrent user request:") {
             return Some(&input[req_idx + 1..]);
         }
-        return Some("");
+        return None;
     }
 
     // 7. Leading "Current user request:" delimiter line.
@@ -241,27 +241,27 @@ fn strip_one_tagged<'a>(input: &'a str, blocks: &[(&str, &str)]) -> Option<&'a s
             if let Some(close_idx) = lower.find(close) {
                 return Some(&input[close_idx + close.len()..]);
             }
-            return Some("");
+            return None;
         }
     }
     None
 }
 
-fn strip_fenced_metadata_block(input: &str) -> &str {
+fn strip_fenced_metadata_block(input: &str) -> Option<&str> {
     let after_header = after_current_line(input);
     let trimmed = after_header.trim_start();
     if !trimmed.starts_with("```") {
-        return after_header;
+        return Some(after_header);
     }
     let after_open = after_current_line(trimmed);
     let mut offset = 0usize;
     for line in after_open.split_inclusive('\n') {
         offset += line.len();
         if line.trim() == "```" {
-            return &after_open[offset..];
+            return Some(&after_open[offset..]);
         }
     }
-    ""
+    None
 }
 
 fn after_current_line(input: &str) -> &str {
@@ -361,5 +361,25 @@ mod tests {
         assert!(is_host_envelope(
             r#"<external_openclaw_current_sender>{"sender":{"name":"Donnie"}}</external_openclaw_current_sender>"#
         ));
+    }
+
+    #[test]
+    fn agents_heading_for_path_preserves_following_user_lines_and_unclosed_blocks_do_not_wipe() {
+        let with_body = "# AGENTS.md instructions for /work/tang\nPlease audit the enclosure CAD.";
+        assert_eq!(
+            strip_leading_host_envelopes("codex", with_body),
+            "Please audit the enclosure CAD."
+        );
+        let unclosed_tag = "<environment_context>no closing tag\nReal user text follows";
+        assert_eq!(
+            strip_leading_host_envelopes("codex", unclosed_tag),
+            unclosed_tag
+        );
+        let unclosed_fence =
+            "Conversation info: ⟦openclaw:ctx⟧\n```json\n{\"a\":1}\nKeep this line";
+        assert_eq!(
+            strip_leading_host_envelopes("openclaw", unclosed_fence),
+            unclosed_fence
+        );
     }
 }

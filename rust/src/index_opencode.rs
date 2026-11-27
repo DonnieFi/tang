@@ -48,6 +48,7 @@ pub fn index_opencode(
     let mut warnings = Vec::new();
     let mut protected = HashSet::new();
     let mut seen_ids = HashSet::new();
+    let mut checkpoint_safe = true;
     let mut skipped = 0;
 
     let db_candidate = if home.is_file() {
@@ -96,6 +97,7 @@ pub fn index_opencode(
         exports.sort();
         for path in exports {
             if is_symlink(&path) {
+                checkpoint_safe = false;
                 warnings.push(format!(
                     "skipped symlinked OpenCode export {}",
                     path.display()
@@ -133,6 +135,8 @@ pub fn index_opencode(
                             checkpoint.remember(&source_id, &prior_fp, false);
                         }
                         protected.insert(source_id);
+                    } else {
+                        checkpoint_safe = false;
                     }
                     warnings.push(message);
                 }
@@ -151,7 +155,7 @@ pub fn index_opencode(
         &saved,
         &protected,
         &mut checkpoint,
-        true,
+        checkpoint_safe,
     )?;
     Ok(OpenCodeIndexResult {
         indexed: wrote.indexed,

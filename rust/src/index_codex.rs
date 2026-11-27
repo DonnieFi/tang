@@ -53,11 +53,17 @@ pub fn index_codex(
     let mut protected = HashSet::new();
     let prior = load_checkpoint(database_path, &project.key, "codex", &namespace)?;
     let mut checkpoint = Checkpoint::default();
+    let mut checkpoint_safe = true;
     let mut skipped = 0;
     for log in logs {
         if is_symlink(&log) {
             if let Some(source_id) = source_id_for_log(&log, &namespace) {
+                if let Some(prior_fp) = prior.fingerprints.get(&source_id).cloned() {
+                    checkpoint.remember(&source_id, &prior_fp, false);
+                }
                 protected.insert(source_id);
+            } else {
+                checkpoint_safe = false;
             }
             warnings.push(format!("skipped symlinked Codex log {}", log.display()));
             continue;
@@ -75,11 +81,13 @@ pub fn index_codex(
             }
             Ok(None) => skipped += 1,
             Err(message) => {
-                if let Some((source_id, _)) = log_fingerprint(&log, &namespace) {
-                    if let Some(prior) = prior.fingerprints.get(&source_id).cloned() {
-                        checkpoint.remember(&source_id, &prior, false);
+                if let Some(source_id) = source_id_for_log(&log, &namespace) {
+                    if let Some(prior_fp) = prior.fingerprints.get(&source_id).cloned() {
+                        checkpoint.remember(&source_id, &prior_fp, false);
                     }
                     protected.insert(source_id);
+                } else {
+                    checkpoint_safe = false;
                 }
                 warnings.push(message);
             }
@@ -96,7 +104,7 @@ pub fn index_codex(
         &saved,
         &protected,
         &mut checkpoint,
-        true,
+        checkpoint_safe,
     )?;
     Ok(CodexIndexResult {
         indexed: wrote.indexed,
@@ -267,6 +275,9 @@ fn collect_logs(dir: &Path, logs: &mut Vec<PathBuf>) -> Result<()> {
         })?;
         let path = entry.path();
         if is_symlink(&path) {
+            if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                logs.push(path);
+            }
             continue;
         }
         if path.is_dir() {

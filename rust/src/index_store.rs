@@ -336,7 +336,7 @@ fn load_checkpoint_from(
     let Ok(value) = serde_json::from_str::<Value>(&raw) else {
         return Ok(Checkpoint::default());
     };
-    if value.get("schema_version").and_then(Value::as_i64) != Some(4) {
+    if value.get("schema_version").and_then(Value::as_i64) != Some(5) {
         return Ok(Checkpoint::default());
     }
     let Some(fingerprints) = value.get("fingerprints").and_then(Value::as_object) else {
@@ -379,7 +379,7 @@ fn save_checkpoint(
         .collect::<Vec<_>>();
     validated.sort();
     let cursor = serde_json::to_string(&json!({
-        "schema_version": 4,
+        "schema_version": 5,
         "fingerprints": checkpoint.fingerprints,
         "validated": validated,
     }))
@@ -526,13 +526,22 @@ fn upsert(
         )
         .optional()
         .map_err(storage)?;
-    let handle = match existing {
-        Some((existing_project, Some(handle))) if existing_project == project_key => handle,
-        _ => next_handle(connection, project_key, handle_prefix)?,
+    // Preserve historical project_key and session_handle on existing sessions so
+    // continuation_edges and user-facing handles never dangle when paths or aliases change.
+    let (effective_project_key, handle) = match existing {
+        Some((existing_project, Some(handle))) => (existing_project, handle),
+        Some((existing_project, None)) => {
+            let handle = next_handle(connection, &existing_project, handle_prefix)?;
+            (existing_project, handle)
+        }
+        None => {
+            let handle = next_handle(connection, project_key, handle_prefix)?;
+            (project_key.to_string(), handle)
+        }
     };
     // A custom title is user-owned. Reindexing may derive a new label, but an
     // existing session_overrides row keeps that label on the session.
-    let title = session_override_title(connection, &record.source_id, project_key)?
+    let title = session_override_title(connection, &record.source_id, &effective_project_key)?
         .or_else(|| record.title.clone());
     connection
         .execute(
@@ -543,8 +552,6 @@ fn upsert(
                 canonical_wing
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sha256', ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15)
              ON CONFLICT(source_id) DO UPDATE SET
-                project_key=excluded.project_key,
-                session_handle=excluded.session_handle,
                 locator=excluded.locator,
                 fingerprint_value=excluded.fingerprint_value,
                 project_hint=excluded.project_hint,
@@ -557,7 +564,7 @@ fn upsert(
                 canonical_wing=excluded.canonical_wing",
             rusqlite::params![
                 record.source_id,
-                project_key,
+                effective_project_key,
                 adapter,
                 record.namespace,
                 record.native_id,
@@ -581,7 +588,6 @@ fn upsert(
                 capsule_fingerprint, byte_count, updated_at
              ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(source_id) DO UPDATE SET
-                project_key=excluded.project_key,
                 content_json=excluded.content_json,
                 search_text=excluded.search_text,
                 capsule_fingerprint=excluded.capsule_fingerprint,
@@ -589,7 +595,7 @@ fn upsert(
                 updated_at=excluded.updated_at",
             rusqlite::params![
                 record.source_id,
-                project_key,
+                effective_project_key,
                 record.content_json,
                 record.search_text,
                 record.capsule_fingerprint,
@@ -600,7 +606,7 @@ fn upsert(
         .map_err(storage)?;
     sync_search(
         connection,
-        project_key,
+        &effective_project_key,
         &record.source_id,
         &record.search_text,
     )?;
