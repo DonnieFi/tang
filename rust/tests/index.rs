@@ -337,7 +337,7 @@ fn reindex_skips_unchanged_codex_logs_and_records_a_checkpoint() {
     let version: i64 = database
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     drop(database);
 
     let mut changed = fs::read_to_string(&log).unwrap();

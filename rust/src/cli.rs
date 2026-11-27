@@ -63,7 +63,7 @@ const HELP: &str = "\
 Tang 2.0 catalog
 
 Usage:
-  tang index [--cwd DIR] [--database PATH] [--codex-home PATH] [--grok-home PATH] [--opencode-home PATH] [--cursor-home PATH] [--claude-home PATH] [--antigravity-home PATH] [--openclaw-home PATH] [--json]
+  tang index [--all] [--cwd DIR] [--database PATH] [--codex-home PATH] [--grok-home PATH] [--opencode-home PATH] [--cursor-home PATH] [--claude-home PATH] [--antigravity-home PATH] [--openclaw-home PATH] [--json]
   tang browse [--directory TEXT] [--harness NAME]
   tang catalog sync [--cwd DIR] [--database PATH] [--catalog PATH] [--json]
   tang recall [QUERY] [--label NAME] [--category NAME] [--harness NAME] [--limit N]
@@ -89,6 +89,75 @@ Graph renders the Multiverse Map. Demo uses an in-memory graph and does not
 touch a database.
 ";
 
+#[derive(Default)]
+struct IndexAccum {
+    indexed: i64,
+    deleted: i64,
+    unchanged: i64,
+    skipped: i64,
+    warnings: Vec<String>,
+    failed_stores: Vec<String>,
+}
+
+impl IndexAccum {
+    fn add(
+        &mut self,
+        indexed: i64,
+        deleted: i64,
+        unchanged: i64,
+        skipped: i64,
+        warnings: Vec<String>,
+    ) {
+        self.indexed += indexed;
+        self.deleted += deleted;
+        self.unchanged += unchanged;
+        self.skipped += skipped;
+        self.warnings.extend(warnings);
+    }
+
+    fn record_failure(&mut self, adapter: &str, path: &Path, message: &str) {
+        let entry = format!("{adapter} ({}): {message}", path.display());
+        self.failed_stores.push(entry.clone());
+        self.warnings.push(format!("failed to index {entry}"));
+    }
+}
+
+enum StorePresence {
+    Present,
+    Absent,
+    Unreadable(String),
+}
+
+fn probe_store(root: &Path, sentinel: Option<&Path>) -> StorePresence {
+    let root_meta = match std::fs::symlink_metadata(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return StorePresence::Absent,
+        Err(err) => return StorePresence::Unreadable(err.to_string()),
+        Ok(meta) => meta,
+    };
+    if root_meta.is_dir() {
+        if let Err(err) = std::fs::read_dir(root) {
+            return StorePresence::Unreadable(err.to_string());
+        }
+    }
+    if let Some(inner) = sentinel {
+        let inner_meta = match std::fs::symlink_metadata(inner) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return StorePresence::Absent,
+            Err(err) => return StorePresence::Unreadable(err.to_string()),
+            Ok(meta) => meta,
+        };
+        if inner_meta.is_dir() {
+            if let Err(err) = std::fs::read_dir(inner) {
+                return StorePresence::Unreadable(err.to_string());
+            }
+        } else if inner_meta.is_file() {
+            if let Err(err) = std::fs::File::open(inner) {
+                return StorePresence::Unreadable(err.to_string());
+            }
+        }
+    }
+    StorePresence::Present
+}
+
 fn index_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
     let flags = parse_flags(args)?;
     let cwd = flags
@@ -97,84 +166,108 @@ fn index_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let project = resolve_project(&cwd)?;
     let database = index_path(&flags);
-    let mut indexed = 0;
-    let mut deleted = 0;
-    let mut unchanged = 0;
-    let mut skipped = 0;
-    let mut warnings = Vec::new();
-    let explicit = flags.codex_home.is_some()
-        || flags.grok_home.is_some()
-        || flags.opencode_home.is_some()
-        || flags.cursor_home.is_some()
-        || flags.claude_home.is_some()
-        || flags.antigravity_home.is_some()
-        || flags.openclaw_home.is_some();
-    if flags.codex_home.is_some() || !explicit {
-        let codex_home = flags.codex_home.clone().unwrap_or_else(default_codex_home);
-        let result = index_codex(&codex_home, &project, &database)?;
-        indexed += result.indexed;
-        deleted += result.deleted;
-        unchanged += result.unchanged;
-        skipped += result.skipped;
-        warnings.extend(result.warnings);
+    let mut acc = IndexAccum::default();
+
+    if flags.all {
+        // Single WAL writer: ensure the database exists in WAL mode, then
+        // sequentially index every detected local harness store.
+        let _ = crate::index_store::open_project_database(&database)?;
+        index_all_stores(&flags, &project, &database, &mut acc);
+    } else {
+        let explicit = flags.codex_home.is_some()
+            || flags.grok_home.is_some()
+            || flags.opencode_home.is_some()
+            || flags.cursor_home.is_some()
+            || flags.claude_home.is_some()
+            || flags.antigravity_home.is_some()
+            || flags.openclaw_home.is_some();
+        if flags.codex_home.is_some() || !explicit {
+            let codex_home = flags.codex_home.clone().unwrap_or_else(default_codex_home);
+            let result = index_codex(&codex_home, &project, &database)?;
+            acc.add(
+                result.indexed,
+                result.deleted,
+                result.unchanged,
+                result.skipped,
+                result.warnings,
+            );
+        }
+        if let Some(grok_home) = &flags.grok_home {
+            let result = index_grok(grok_home, &project, &database)?;
+            acc.add(
+                result.indexed,
+                result.deleted,
+                result.unchanged,
+                result.skipped,
+                result.warnings,
+            );
+        }
+        if let Some(opencode_home) = &flags.opencode_home {
+            let result = index_opencode(opencode_home, &project, &database)?;
+            acc.add(
+                result.indexed,
+                result.deleted,
+                result.unchanged,
+                result.skipped,
+                result.warnings,
+            );
+        }
+        if let Some(cursor_home) = &flags.cursor_home {
+            let result = index_cursor(cursor_home, &project, &database)?;
+            acc.add(
+                result.indexed,
+                result.deleted,
+                result.unchanged,
+                result.skipped,
+                result.warnings,
+            );
+        }
+        if let Some(claude_home) = &flags.claude_home {
+            let result = index_claude(claude_home, &project, &database)?;
+            acc.add(
+                result.indexed,
+                result.deleted,
+                result.unchanged,
+                result.skipped,
+                result.warnings,
+            );
+        }
+        if let Some(antigravity_home) = &flags.antigravity_home {
+            let result = index_antigravity(antigravity_home, &project, &database)?;
+            acc.add(
+                result.indexed,
+                result.deleted,
+                result.unchanged,
+                result.skipped,
+                result.warnings,
+            );
+        }
+        if let Some(openclaw_home) = &flags.openclaw_home {
+            let result = index_openclaw(openclaw_home, &project, &database)?;
+            acc.add(
+                result.indexed,
+                result.deleted,
+                result.unchanged,
+                result.skipped,
+                result.warnings,
+            );
+        }
     }
-    if let Some(grok_home) = &flags.grok_home {
-        let result = index_grok(grok_home, &project, &database)?;
-        indexed += result.indexed;
-        deleted += result.deleted;
-        unchanged += result.unchanged;
-        skipped += result.skipped;
-        warnings.extend(result.warnings);
+
+    if database.is_file() {
+        let config = crate::config::load_config();
+        let _ = crate::index_store::refresh_project_aliases(&database, &config)?;
     }
-    if let Some(opencode_home) = &flags.opencode_home {
-        let result = index_opencode(opencode_home, &project, &database)?;
-        indexed += result.indexed;
-        deleted += result.deleted;
-        unchanged += result.unchanged;
-        skipped += result.skipped;
-        warnings.extend(result.warnings);
-    }
-    if let Some(cursor_home) = &flags.cursor_home {
-        let result = index_cursor(cursor_home, &project, &database)?;
-        indexed += result.indexed;
-        deleted += result.deleted;
-        unchanged += result.unchanged;
-        skipped += result.skipped;
-        warnings.extend(result.warnings);
-    }
-    if let Some(claude_home) = &flags.claude_home {
-        let result = index_claude(claude_home, &project, &database)?;
-        indexed += result.indexed;
-        deleted += result.deleted;
-        unchanged += result.unchanged;
-        skipped += result.skipped;
-        warnings.extend(result.warnings);
-    }
-    if let Some(antigravity_home) = &flags.antigravity_home {
-        let result = index_antigravity(antigravity_home, &project, &database)?;
-        indexed += result.indexed;
-        deleted += result.deleted;
-        unchanged += result.unchanged;
-        skipped += result.skipped;
-        warnings.extend(result.warnings);
-    }
-    if let Some(openclaw_home) = &flags.openclaw_home {
-        let result = index_openclaw(openclaw_home, &project, &database)?;
-        indexed += result.indexed;
-        deleted += result.deleted;
-        unchanged += result.unchanged;
-        skipped += result.skipped;
-        warnings.extend(result.warnings);
-    }
+
     let result = CodexIndexResult {
-        indexed,
-        deleted,
-        unchanged,
-        skipped,
-        warnings,
+        indexed: acc.indexed,
+        deleted: acc.deleted,
+        unchanged: acc.unchanged,
+        skipped: acc.skipped,
+        warnings: acc.warnings,
     };
     if flags.json {
-        writeln!(stdout, "{}", index_json(&result)).map_err(io_error)?;
+        writeln!(stdout, "{}", index_json(&result, &acc.failed_stores)).map_err(io_error)?;
     } else {
         writeln!(
             stdout,
@@ -189,21 +282,216 @@ fn index_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+fn index_all_stores(
+    flags: &Flags,
+    project: &crate::project::ProjectIdentity,
+    database: &Path,
+    acc: &mut IndexAccum,
+) {
+    let home = home_dir();
+
+    // 1. Codex (primary + any embedded OpenClaw agent codex-home stores).
+    let mut codex_homes = Vec::new();
+    if let Some(explicit) = &flags.codex_home {
+        codex_homes.push(explicit.clone());
+    } else {
+        codex_homes.push(default_codex_home());
+        let openclaw_root = flags
+            .openclaw_home
+            .clone()
+            .unwrap_or_else(|| home.join(".openclaw"));
+        let agents_dir = openclaw_root.join("agents");
+        if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+            let mut embedded = Vec::new();
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("agent").join("codex-home");
+                if candidate.join("sessions").symlink_metadata().is_ok() {
+                    embedded.push(candidate);
+                }
+            }
+            embedded.sort();
+            codex_homes.extend(embedded);
+        }
+    }
+    for codex_home in codex_homes {
+        let sentinel = codex_home.join("sessions");
+        match probe_store(&codex_home, Some(&sentinel)) {
+            StorePresence::Absent => {}
+            StorePresence::Unreadable(err) => acc.record_failure("codex", &codex_home, &err),
+            StorePresence::Present => match index_codex(&codex_home, project, database) {
+                Ok(res) => acc.add(
+                    res.indexed,
+                    res.deleted,
+                    res.unchanged,
+                    res.skipped,
+                    res.warnings,
+                ),
+                Err(err) => acc.record_failure("codex", &codex_home, &err.message),
+            },
+        }
+    }
+
+    // 2. OpenClaw
+    let openclaw_home = flags
+        .openclaw_home
+        .clone()
+        .unwrap_or_else(|| home.join(".openclaw"));
+    let oc_sentinel = openclaw_home.join("agents");
+    match probe_store(&openclaw_home, Some(&oc_sentinel)) {
+        StorePresence::Absent => {}
+        StorePresence::Unreadable(err) => acc.record_failure("openclaw", &openclaw_home, &err),
+        StorePresence::Present => match index_openclaw(&openclaw_home, project, database) {
+            Ok(res) => acc.add(
+                res.indexed,
+                res.deleted,
+                res.unchanged,
+                res.skipped,
+                res.warnings,
+            ),
+            Err(err) if err.code == "missing-store" => {}
+            Err(err) => acc.record_failure("openclaw", &openclaw_home, &err.message),
+        },
+    }
+
+    // 3. Grok
+    let grok_home = flags
+        .grok_home
+        .clone()
+        .unwrap_or_else(|| home.join(".grok"));
+    let grok_sentinel = grok_home.join("sessions");
+    match probe_store(&grok_home, Some(&grok_sentinel)) {
+        StorePresence::Absent => {}
+        StorePresence::Unreadable(err) => acc.record_failure("grok", &grok_home, &err),
+        StorePresence::Present => match index_grok(&grok_home, project, database) {
+            Ok(res) => acc.add(
+                res.indexed,
+                res.deleted,
+                res.unchanged,
+                res.skipped,
+                res.warnings,
+            ),
+            Err(err) => acc.record_failure("grok", &grok_home, &err.message),
+        },
+    }
+
+    // 4. Cursor
+    let cursor_home = flags
+        .cursor_home
+        .clone()
+        .unwrap_or_else(|| home.join(".cursor"));
+    let cursor_sentinel = cursor_home.join("projects");
+    match probe_store(&cursor_home, Some(&cursor_sentinel)) {
+        StorePresence::Absent => {}
+        StorePresence::Unreadable(err) => acc.record_failure("cursor", &cursor_home, &err),
+        StorePresence::Present => match index_cursor(&cursor_home, project, database) {
+            Ok(res) => acc.add(
+                res.indexed,
+                res.deleted,
+                res.unchanged,
+                res.skipped,
+                res.warnings,
+            ),
+            Err(err) if err.message == "No Cursor agent transcripts were found." => {}
+            Err(err) => acc.record_failure("cursor", &cursor_home, &err.message),
+        },
+    }
+
+    // 5. Claude
+    let claude_home = flags
+        .claude_home
+        .clone()
+        .unwrap_or_else(|| home.join(".claude"));
+    let claude_sentinel = claude_home.join("projects");
+    match probe_store(&claude_home, Some(&claude_sentinel)) {
+        StorePresence::Absent => {}
+        StorePresence::Unreadable(err) => acc.record_failure("claude", &claude_home, &err),
+        StorePresence::Present => match index_claude(&claude_home, project, database) {
+            Ok(res) => acc.add(
+                res.indexed,
+                res.deleted,
+                res.unchanged,
+                res.skipped,
+                res.warnings,
+            ),
+            Err(err) => acc.record_failure("claude", &claude_home, &err.message),
+        },
+    }
+
+    // 6. OpenCode
+    let opencode_home = flags
+        .opencode_home
+        .clone()
+        .unwrap_or_else(default_opencode_home);
+    match probe_store(&opencode_home, None) {
+        StorePresence::Absent => {}
+        StorePresence::Unreadable(err) => acc.record_failure("opencode", &opencode_home, &err),
+        StorePresence::Present => match index_opencode(&opencode_home, project, database) {
+            Ok(res) => acc.add(
+                res.indexed,
+                res.deleted,
+                res.unchanged,
+                res.skipped,
+                res.warnings,
+            ),
+            Err(err) => acc.record_failure("opencode", &opencode_home, &err.message),
+        },
+    }
+
+    // 7. Antigravity
+    let antigravity_homes = if let Some(explicit) = &flags.antigravity_home {
+        vec![explicit.clone()]
+    } else {
+        vec![
+            home.join(".gemini").join("antigravity-cli"),
+            home.join(".gemini").join("antigravity"),
+            home.join(".antigravity"),
+        ]
+    };
+    for ag_home in antigravity_homes {
+        let sentinel = ag_home.join("history.jsonl");
+        match probe_store(&ag_home, Some(&sentinel)) {
+            StorePresence::Absent => {}
+            StorePresence::Unreadable(err) => acc.record_failure("antigravity", &ag_home, &err),
+            StorePresence::Present => match index_antigravity(&ag_home, project, database) {
+                Ok(res) => acc.add(
+                    res.indexed,
+                    res.deleted,
+                    res.unchanged,
+                    res.skipped,
+                    res.warnings,
+                ),
+                Err(err) => acc.record_failure("antigravity", &ag_home, &err.message),
+            },
+        }
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 fn default_codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".codex")
-        })
+        .unwrap_or_else(|| home_dir().join(".codex"))
 }
 
-fn index_json(result: &CodexIndexResult) -> String {
+fn default_opencode_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| home_dir().join(".local").join("share"))
+        .join("opencode")
+}
+
+fn index_json(result: &CodexIndexResult, failed_stores: &[String]) -> String {
     compact(&json!({
         "deleted": result.deleted,
+        "failed_stores": failed_stores,
         "indexed": result.indexed,
         "schema_version": 1,
         "unchanged": result.unchanged,

@@ -1,10 +1,14 @@
 //! Shared writer for per-project session rows. Native logs are never modified.
 
+use crate::config::{load_config, TangConfig};
+pub use crate::envelope::{is_host_envelope, strip_leading_host_envelopes};
 use crate::error::{storage, Result, TangError};
+use crate::project::resolve_canonical_wing;
 use crate::redact::{redact, ContentKind};
 use crate::timeutil::rfc3339_now;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -12,23 +16,14 @@ use std::time::Duration;
 
 const GLOBAL_INDEX_SCOPE: &str = "global";
 
-// Host-provided wrappers that Codex records as visible user messages. They are
-// not a session title or recoverable user intent, so they never enter a capsule.
-const HOST_ENVELOPE_PREFIXES: &[&str] = &[
-    "# agents.md instructions for ",
-    "<environment_context>",
-    "<permissions instructions>",
-    "<skills_instructions>",
-    "<apps_instructions>",
-    "<plugins_instructions>",
-    "<recommended_plugins>",
-];
-
-pub fn is_host_envelope(text: &str) -> bool {
-    let normalized = text.trim_start().to_lowercase();
-    HOST_ENVELOPE_PREFIXES
-        .iter()
-        .any(|prefix| normalized.starts_with(prefix))
+/// Deterministic SHA-256 fingerprint of cleaned capsule bytes (shared
+/// invalidation key for wiki staleness and embedding updates).
+pub fn compute_capsule_fingerprint(content_json: &str, search_text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content_json.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(search_text.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 /// Fallback timestamp for stores whose transcript rows carry no usable time.
@@ -55,6 +50,7 @@ pub struct SavedSession {
     pub title: Option<String>,
     pub search_text: String,
     pub content_json: String,
+    pub capsule_fingerprint: String,
     pub byte_count: i64,
 }
 
@@ -127,9 +123,15 @@ pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSessi
     } = draft;
     let redacted = turns
         .into_iter()
-        .map(|(role, text)| (role, redact(&text, ContentKind::VisibleText)))
+        .map(|(role, text)| {
+            let cleaned = if role == "user" {
+                strip_leading_host_envelopes(adapter, &text)
+            } else {
+                text
+            };
+            (role, redact(&cleaned, ContentKind::VisibleText))
+        })
         .filter(|(_, text)| !text.trim().is_empty())
-        .filter(|(_, text)| !is_host_envelope(text))
         .collect::<Vec<_>>();
     // Match the Python capsule: keep the first user task plus the most recent
     // turns, instead of the oldest four turns of a long session.
@@ -139,6 +141,7 @@ pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSessi
         .find(|&&index| redacted[index].0 == "user")
         .map(|&index| bound_chars(&redacted[index].1, 96));
     let title = title
+        .map(|value| strip_leading_host_envelopes(adapter, &value))
         .map(|value| redact(&value, ContentKind::Title))
         .filter(|value| !value.trim().is_empty())
         .or(derived);
@@ -171,6 +174,7 @@ pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSessi
     if encoded.len() > 8_192 {
         return Err(format!("{adapter} capsule exceeds 8 KiB for {locator}"));
     }
+    let capsule_fingerprint = compute_capsule_fingerprint(&encoded, &search_text);
     Ok(SavedSession {
         source_id: format!("{adapter}:{namespace}:{native_id}"),
         native_id: native_id.to_string(),
@@ -183,6 +187,7 @@ pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSessi
         health: health.to_string(),
         title,
         search_text,
+        capsule_fingerprint,
         byte_count: encoded.len() as i64,
         content_json: encoded,
     })
@@ -226,19 +231,44 @@ pub fn write_sessions(
     checkpoint_safe: bool,
 ) -> Result<IndexWrite> {
     let mut database = open_project_database(database_path)?;
+    let config = load_config();
     let indexed_at = rfc3339_now();
     let tx = database
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
+    let mut place_cache: std::collections::HashMap<String, crate::project::SessionPlace> =
+        std::collections::HashMap::new();
+    let mut wing_cache: std::collections::HashMap<
+        (String, String),
+        crate::project::WingResolution,
+    > = std::collections::HashMap::new();
     let mut indexed = 0;
     for session in sessions {
-        let place = crate::project::place_session(&session.project_hint, scope.project_key);
+        let place = place_cache
+            .entry(session.project_hint.clone())
+            .or_insert_with(|| {
+                crate::project::place_session(&session.project_hint, scope.project_key)
+            });
+        let wing = wing_cache
+            .entry((session.project_hint.clone(), place.project_key.clone()))
+            .or_insert_with(|| {
+                resolve_canonical_wing(&session.project_hint, &place.project_key, &config)
+            });
         upsert(
             &tx,
             scope.adapter,
             scope.handle_prefix,
             session,
             &place.project_key,
+            &wing.canonical_wing,
+            &indexed_at,
+        )?;
+        upsert_project_alias(
+            &tx,
+            &session.project_hint,
+            &place.project_key,
+            &wing.canonical_wing,
+            &wing.resolution_source,
             &indexed_at,
         )?;
         replace_directory_tag(&tx, &session.source_id, &place.directory_tag)?;
@@ -415,6 +445,7 @@ pub fn open_project_database(path: &Path) -> Result<Connection> {
                 native_available INTEGER NOT NULL DEFAULT 1,
                 session_handle TEXT,
                 title TEXT,
+                canonical_wing TEXT,
                 UNIQUE(adapter, source_namespace, native_id)
             );
             CREATE UNIQUE INDEX IF NOT EXISTS sessions_project_handle
@@ -427,9 +458,19 @@ pub fn open_project_database(path: &Path) -> Result<Connection> {
                 schema_version INTEGER NOT NULL,
                 content_json TEXT NOT NULL,
                 search_text TEXT NOT NULL,
+                capsule_fingerprint TEXT NOT NULL DEFAULT '',
                 byte_count INTEGER NOT NULL CHECK(byte_count <= 8192),
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS project_aliases (
+                raw_hint TEXT PRIMARY KEY,
+                project_key TEXT NOT NULL,
+                canonical_wing TEXT NOT NULL,
+                resolution_source TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS project_aliases_wing
+                ON project_aliases(canonical_wing);
             CREATE TABLE IF NOT EXISTS continuation_edges (
                 source_id TEXT NOT NULL,
                 target_id TEXT NOT NULL,
@@ -456,12 +497,13 @@ pub fn open_project_database(path: &Path) -> Result<Connection> {
     ensure_capsules_fts(&connection)?;
     ensure_session_overrides(&connection)?;
     ensure_session_tags(&connection)?;
+    ensure_hygiene_schema(&connection)?;
     let current: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(storage)?;
-    if current < 8 {
+    if current < 9 {
         connection
-            .pragma_update(None, "user_version", 8)
+            .pragma_update(None, "user_version", 9)
             .map_err(storage)?;
     }
     Ok(connection)
@@ -473,6 +515,7 @@ fn upsert(
     handle_prefix: &str,
     record: &SavedSession,
     project_key: &str,
+    canonical_wing: &str,
     indexed_at: &str,
 ) -> Result<()> {
     let existing: Option<(String, Option<String>)> = connection
@@ -496,8 +539,9 @@ fn upsert(
             "INSERT INTO sessions(
                 source_id, project_key, adapter, source_namespace, native_id, locator,
                 fingerprint_algorithm, fingerprint_value, project_hint, started_at,
-                updated_at, health, indexed_at, native_available, session_handle, title
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sha256', ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14)
+                updated_at, health, indexed_at, native_available, session_handle, title,
+                canonical_wing
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sha256', ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15)
              ON CONFLICT(source_id) DO UPDATE SET
                 project_key=excluded.project_key,
                 session_handle=excluded.session_handle,
@@ -509,7 +553,8 @@ fn upsert(
                 health=excluded.health,
                 indexed_at=excluded.indexed_at,
                 native_available=1,
-                title=COALESCE(excluded.title, sessions.title)",
+                title=COALESCE(excluded.title, sessions.title),
+                canonical_wing=excluded.canonical_wing",
             rusqlite::params![
                 record.source_id,
                 project_key,
@@ -525,6 +570,7 @@ fn upsert(
                 indexed_at,
                 handle,
                 title,
+                canonical_wing,
             ],
         )
         .map_err(storage)?;
@@ -532,12 +578,13 @@ fn upsert(
         .execute(
             "INSERT INTO capsules(
                 source_id, project_key, schema_version, content_json, search_text,
-                byte_count, updated_at
-             ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
+                capsule_fingerprint, byte_count, updated_at
+             ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(source_id) DO UPDATE SET
                 project_key=excluded.project_key,
                 content_json=excluded.content_json,
                 search_text=excluded.search_text,
+                capsule_fingerprint=excluded.capsule_fingerprint,
                 byte_count=excluded.byte_count,
                 updated_at=excluded.updated_at",
             rusqlite::params![
@@ -545,6 +592,7 @@ fn upsert(
                 project_key,
                 record.content_json,
                 record.search_text,
+                record.capsule_fingerprint,
                 record.byte_count,
                 record.updated_at,
             ],
@@ -671,6 +719,163 @@ pub fn ensure_project_search(db: &Connection) -> Result<()> {
     )
     .map_err(storage)?;
     Ok(())
+}
+
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut statement = connection.prepare(&sql).map_err(storage)?;
+    let cols = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    Ok(cols)
+}
+
+fn ensure_hygiene_schema(connection: &Connection) -> Result<()> {
+    let session_cols = table_columns(connection, "sessions")?;
+    if !session_cols.iter().any(|col| col == "canonical_wing") {
+        connection
+            .execute("ALTER TABLE sessions ADD COLUMN canonical_wing TEXT", [])
+            .map_err(storage)?;
+    }
+    connection
+        .execute(
+            "CREATE INDEX IF NOT EXISTS sessions_canonical_wing
+                ON sessions(canonical_wing, updated_at DESC, source_id)",
+            [],
+        )
+        .map_err(storage)?;
+
+    let capsule_cols = table_columns(connection, "capsules")?;
+    if !capsule_cols.iter().any(|col| col == "capsule_fingerprint") {
+        connection
+            .execute(
+                "ALTER TABLE capsules ADD COLUMN capsule_fingerprint TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(storage)?;
+    }
+
+    // Deterministically backfill any empty capsule_fingerprint rows.
+    let mut stmt = connection
+        .prepare(
+            "SELECT source_id, content_json, search_text
+             FROM capsules
+             WHERE capsule_fingerprint IS NULL OR capsule_fingerprint = ''",
+        )
+        .map_err(storage)?;
+    let missing = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+    for (source_id, content_json, search_text) in missing {
+        let fp = compute_capsule_fingerprint(&content_json, &search_text);
+        connection
+            .execute(
+                "UPDATE capsules SET capsule_fingerprint = ?1 WHERE source_id = ?2",
+                rusqlite::params![fp, source_id],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn upsert_project_alias(
+    connection: &Connection,
+    raw_hint: &str,
+    project_key: &str,
+    canonical_wing: &str,
+    resolution_source: &str,
+    updated_at: &str,
+) -> Result<()> {
+    let trimmed = raw_hint.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "INSERT INTO project_aliases(
+                raw_hint, project_key, canonical_wing, resolution_source, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(raw_hint) DO UPDATE SET
+                project_key = excluded.project_key,
+                canonical_wing = excluded.canonical_wing,
+                resolution_source = excluded.resolution_source,
+                updated_at = excluded.updated_at",
+            rusqlite::params![
+                trimmed,
+                project_key,
+                canonical_wing,
+                resolution_source,
+                updated_at,
+            ],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// Refresh `sessions.canonical_wing` and `project_aliases` across existing rows
+/// without mutating `source_id`, `project_key`, `session_handle`, or
+/// `continuation_edges`.
+pub fn refresh_project_aliases(database_path: &Path, config: &TangConfig) -> Result<usize> {
+    let mut database = open_project_database(database_path)?;
+    let now = rfc3339_now();
+    let tx = database
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let mut stmt = tx
+        .prepare("SELECT source_id, project_key, project_hint FROM sessions")
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+    let mut wing_cache: std::collections::HashMap<
+        (String, String),
+        crate::project::WingResolution,
+    > = std::collections::HashMap::new();
+    let mut seen_aliases: HashSet<String> = HashSet::new();
+    let mut updated = 0usize;
+    for (source_id, project_key, project_hint) in rows {
+        let wing = wing_cache
+            .entry((project_hint.clone(), project_key.clone()))
+            .or_insert_with(|| resolve_canonical_wing(&project_hint, &project_key, config));
+        tx.execute(
+            "UPDATE sessions SET canonical_wing = ?1 WHERE source_id = ?2",
+            rusqlite::params![wing.canonical_wing, source_id],
+        )
+        .map_err(storage)?;
+        if seen_aliases.insert(project_hint.clone()) {
+            upsert_project_alias(
+                &tx,
+                &project_hint,
+                &project_key,
+                &wing.canonical_wing,
+                &wing.resolution_source,
+                &now,
+            )?;
+        }
+        updated += 1;
+    }
+    tx.commit().map_err(storage)?;
+    Ok(updated)
 }
 
 fn ensure_session_tags(connection: &Connection) -> Result<()> {

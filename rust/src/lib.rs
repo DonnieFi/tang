@@ -5,11 +5,13 @@
 pub mod cards;
 pub mod catalog;
 pub mod cli;
+pub mod config;
 pub mod context_pack;
 pub mod continuity;
 pub mod demo;
 pub mod discovery;
 pub mod doctor;
+pub mod envelope;
 pub mod error;
 pub mod graph;
 pub mod index_antigravity;
