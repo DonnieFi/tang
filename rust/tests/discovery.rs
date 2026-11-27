@@ -575,3 +575,76 @@ title line one line two
     assert!(!rendered.contains('\u{1b}'));
     assert!(rendered.contains("safe [31mred"));
 }
+
+#[test]
+fn search_and_recall_accept_unquoted_hyphens_and_paths() {
+    let db_path = scratch("hyphens");
+    index(
+        &db_path,
+        "codex",
+        "C",
+        &[saved(
+            "codex",
+            "h1",
+            "2026-01-02T00:00:00Z",
+            "complete",
+            "Claw-nx QNX run",
+            &[
+                (
+                    "user",
+                    "check claw-nx setup and hardware/enclosure/v6/build.py",
+                ),
+                ("agent", "The right-side vent detail is ready."),
+            ],
+        )],
+    );
+    index(
+        &db_path,
+        "grok",
+        "G",
+        &[saved(
+            "grok",
+            "h2",
+            "2026-01-03T00:00:00Z",
+            "complete",
+            "Japan notes",
+            &[("user", "Onomichi canal in japan")],
+        )],
+    );
+
+    let db = Connection::open(&db_path).unwrap();
+    let hyphen =
+        search_project(&db, Some(PROJECT), &ask(Some("claw-nx"), None, false, 10)).unwrap();
+    assert_eq!(hyphen.len(), 1);
+    assert_eq!(hyphen[0].handle, "C1");
+
+    let multi = search_project(
+        &db,
+        Some(PROJECT),
+        &ask(Some("right-side vent detail"), None, false, 10),
+    )
+    .unwrap();
+    assert_eq!(multi.len(), 1);
+
+    let path_hit = search_project(
+        &db,
+        Some(PROJECT),
+        &ask(Some("v6/build.py"), None, false, 10),
+    )
+    .unwrap();
+    assert_eq!(path_hit.len(), 1);
+
+    let or_hits = tang::discovery::recall_index(&db, "claw-nx OR japan", 10).unwrap();
+    assert_eq!(or_hits.len(), 2);
+
+    let miss = tang::discovery::recall_index(&db, "kzx-8492-plonq-wump", 10).unwrap();
+    assert!(miss.is_empty());
+
+    let malformed = search_project(
+        &db,
+        Some(PROJECT),
+        &ask(Some("\"unclosed phrase"), None, false, 10),
+    )
+    .unwrap_err();
+    assert_eq!(malformed.code, "malformed-query");
+}

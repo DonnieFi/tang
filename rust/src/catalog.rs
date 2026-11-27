@@ -293,7 +293,7 @@ pub fn recall(catalog: &Connection, query: &RecallQuery<'_>) -> Result<Vec<Recal
         filters.join(" AND ")
     };
     let sql = if let Some(text) = text {
-        params.insert(0, Bound::Text(text.to_string()));
+        params.insert(0, Bound::Text(crate::discovery::normalize_fts_query(text)));
         format!(
             "SELECT {columns}, snippet(catalog_fts, 2, '[', ']', ' … ', 18) AS snippet
              FROM catalog_fts
@@ -826,8 +826,12 @@ fn hit_from_row(row: &rusqlite::Row<'_>) -> Result<RecallHit> {
 }
 
 fn map_recall(error: rusqlite::Error) -> TangError {
-    let text = error.to_string();
-    if text.to_ascii_lowercase().contains("fts") {
+    let text = error.to_string().to_ascii_lowercase();
+    if text.contains("fts")
+        || text.contains("no such column")
+        || text.contains("unterminated string")
+        || text.contains("syntax error")
+    {
         TangError::new("malformed-query", "The recall query is not valid FTS5.")
     } else {
         storage(error)

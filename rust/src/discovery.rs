@@ -104,7 +104,8 @@ pub fn search_project(
          ORDER BY rank, s.updated_at DESC, s.source_id
          LIMIT ?"
     );
-    let mut params = vec![text.to_string()];
+    let fts_query = normalize_fts_query(text);
+    let mut params = vec![fts_query];
     params.extend(scope_params);
     push_filters(&mut params, query);
     params.push(query.limit.to_string());
@@ -311,9 +312,14 @@ pub fn recall_index(db: &Connection, text: &str, limit: i64) -> Result<Vec<Index
          ORDER BY s.updated_at DESC, s.source_id
          LIMIT ?2"
     };
+    let query_param = if table_exists(db, "capsules_fts")? {
+        normalize_fts_query(text)
+    } else {
+        text.to_string()
+    };
     let mut statement = db.prepare(sql).map_err(storage)?;
     let mut rows = statement
-        .query(rusqlite::params![text, limit])
+        .query(rusqlite::params![query_param, limit])
         .map_err(|error| map_search(storage(error)))?;
     let mut found = Vec::new();
     while let Some(row) = rows.next().map_err(|error| map_search(storage(error)))? {
@@ -360,9 +366,86 @@ fn table_exists(db: &Connection, name: &str) -> Result<bool> {
     Ok(found.is_some())
 }
 
+/// Quote bare tokens containing FTS5-hostile punctuation (such as hyphens in
+/// `claw-nx` or slashes/dots in `v6/build.py`) while preserving explicit
+/// quoted phrases, parentheses, boolean/NEAR operators, and prefix wildcards.
+pub(crate) fn normalize_fts_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut chars = raw.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            let mut end = raw.len();
+            let mut closed = false;
+            for (idx, next) in chars.by_ref() {
+                if next == '"' {
+                    end = idx + 1;
+                    closed = true;
+                    break;
+                }
+            }
+            out.push_str(&raw[start..end]);
+            if !closed {
+                break;
+            }
+            continue;
+        }
+        if ch == '(' || ch == ')' {
+            out.push(ch);
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        while let Some(&(idx, next)) = chars.peek() {
+            if next.is_whitespace() || next == '(' || next == ')' || next == '"' {
+                break;
+            }
+            end = idx + next.len_utf8();
+            chars.next();
+        }
+        let token = &raw[start..end];
+        out.push_str(&normalize_fts_token(token));
+    }
+    out
+}
+
+fn normalize_fts_token(token: &str) -> String {
+    if matches!(token, "AND" | "OR" | "NOT" | "NEAR") || token.starts_with("NEAR/") {
+        return token.to_string();
+    }
+    if let Some(rest) = token.strip_prefix("search_text:") {
+        if !rest.is_empty() {
+            return format!("search_text:{}", normalize_fts_token(rest));
+        }
+    }
+    let (base, wildcard) = match token.strip_suffix('*') {
+        Some(prefix) if !prefix.is_empty() => (prefix, true),
+        _ => (token, false),
+    };
+    let has_word_char = base.chars().any(char::is_alphanumeric);
+    let needs_quote = has_word_char && base.chars().any(|c| !(c.is_alphanumeric() || c == '_'));
+    if needs_quote {
+        let escaped = base.replace('"', "\"\"");
+        if wildcard {
+            format!("\"{escaped}\"*")
+        } else {
+            format!("\"{escaped}\"")
+        }
+    } else {
+        token.to_string()
+    }
+}
+
 fn map_search(error: TangError) -> TangError {
     let text = error.message.to_ascii_lowercase();
-    if error.code == "storage-unavailable" && text.contains("fts5") {
+    if error.code == "storage-unavailable"
+        && (text.contains("fts5")
+            || text.contains("no such column")
+            || text.contains("unterminated string")
+            || text.contains("syntax error"))
+    {
         TangError::new("malformed-query", "The search query is not valid FTS5.")
     } else {
         error
