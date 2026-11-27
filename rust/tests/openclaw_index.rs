@@ -117,6 +117,13 @@ fn index_reads_openclaw_sqlite_then_recall_redacts_it() {
     let home = root.join("openclaw");
     let database_path = home.join("agents/main/agent/openclaw-agent.sqlite");
     build_db(&database_path, &project_dir, &foreign_dir);
+    Connection::open(&database_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO transcript_events VALUES ('local-window', 0, NULL, 999)",
+            [],
+        )
+        .unwrap();
     let linked_home = root.join("linked-home");
     let linked_db = linked_home.join("agents/main/agent/openclaw-agent.sqlite");
     fs::create_dir_all(linked_db.parent().unwrap()).unwrap();

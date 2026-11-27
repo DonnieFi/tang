@@ -256,8 +256,12 @@ fn latest_window(
 }
 
 fn read_events(connection: &Connection, session_id: &str) -> Result<Vec<Value>> {
+    // Rows without an inline payload cannot contribute a visible turn.
     let mut statement = connection
-        .prepare("SELECT event_json FROM transcript_events WHERE session_id = ?1 ORDER BY seq")
+        .prepare(
+            "SELECT event_json FROM transcript_events
+             WHERE session_id = ?1 AND event_json IS NOT NULL ORDER BY seq",
+        )
         .map_err(storage)?;
     let rows = statement
         .query_map([session_id], |row| row.get::<_, String>(0))
