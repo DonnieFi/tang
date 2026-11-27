@@ -464,7 +464,40 @@ fn collect_cursor_logs(
         ));
     }
     found.sort();
-    Ok(found)
+    Ok(deduplicate_cursor_logs(found))
+}
+
+fn deduplicate_cursor_logs(logs: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
+    use std::collections::BTreeMap;
+    let mut best: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    for (log, hint) in logs {
+        let Some(native_id) = log.file_stem().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let replace = match best.get(native_id) {
+            None => true,
+            Some((existing_log, existing_hint)) => {
+                cursor_log_rank(&log, &hint) > cursor_log_rank(existing_log, existing_hint)
+            }
+        };
+        if replace {
+            best.insert(native_id.to_string(), (log, hint));
+        }
+    }
+    let mut deduped: Vec<(PathBuf, String)> = best.into_values().collect();
+    deduped.sort();
+    deduped
+}
+
+fn cursor_log_rank(path: &Path, hint: &str) -> (u8, u128) {
+    let not_empty_window = u8::from(!hint.ends_with("/empty-window") && hint != "empty-window");
+    let modified = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    (not_empty_window, modified)
 }
 
 fn collect_transcripts(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {

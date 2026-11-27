@@ -475,17 +475,17 @@ fn upsert(
     project_key: &str,
     indexed_at: &str,
 ) -> Result<()> {
-    let existing: Option<String> = connection
+    let existing: Option<(String, Option<String>)> = connection
         .query_row(
-            "SELECT session_handle FROM sessions WHERE source_id = ?1",
+            "SELECT project_key, session_handle FROM sessions WHERE source_id = ?1",
             [&record.source_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(storage)?;
     let handle = match existing {
-        Some(handle) => handle,
-        None => next_handle(connection, project_key, handle_prefix)?,
+        Some((existing_project, Some(handle))) if existing_project == project_key => handle,
+        _ => next_handle(connection, project_key, handle_prefix)?,
     };
     // A custom title is user-owned. Reindexing may derive a new label, but an
     // existing session_overrides row keeps that label on the session.
@@ -500,6 +500,7 @@ fn upsert(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sha256', ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14)
              ON CONFLICT(source_id) DO UPDATE SET
                 project_key=excluded.project_key,
+                session_handle=excluded.session_handle,
                 locator=excluded.locator,
                 fingerprint_value=excluded.fingerprint_value,
                 project_hint=excluded.project_hint,

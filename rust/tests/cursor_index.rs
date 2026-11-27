@@ -217,3 +217,67 @@ fn index_reads_cursor_sidecar_timestamps() {
     assert_eq!(started, "1970-01-02T00:00:00Z");
     assert_eq!(updated, "1970-01-03T00:00:00Z");
 }
+
+#[test]
+fn duplicate_cursor_uuid_across_projects_does_not_collide_on_session_handle() {
+    let root = scratch();
+    let project_dir = root.join("work");
+    fs::create_dir_all(&project_dir).unwrap();
+    let home = root.join("cursor");
+
+    // Pre-existing session in real project gets R1, plus a shared UUID in both
+    // empty-window and real project that previously tripped UNIQUE(project_key, session_handle).
+    let real_other = home
+        .join("projects/opt-real/agent-transcripts/00000001-0000-0000-0000-000000000001/00000001-0000-0000-0000-000000000001.jsonl");
+    let empty_dupe = home
+        .join("projects/empty-window/agent-transcripts/c9734d21-8c01-4b3b-9846-8344219fcc3c/c9734d21-8c01-4b3b-9846-8344219fcc3c.jsonl");
+    let real_dupe = home
+        .join("projects/opt-real/agent-transcripts/c9734d21-8c01-4b3b-9846-8344219fcc3c/c9734d21-8c01-4b3b-9846-8344219fcc3c.jsonl");
+    for path in [&real_other, &empty_dupe, &real_dupe] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(
+        &real_other,
+        "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"first real project session\"}]}}\n",
+    )
+    .unwrap();
+    fs::write(
+        &empty_dupe,
+        "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"empty window copy\"}]}}\n",
+    )
+    .unwrap();
+    fs::write(
+        &real_dupe,
+        "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"real project copy\"}]}}\n",
+    )
+    .unwrap();
+
+    let db_path = root.join("index.db");
+    let mut stdout = Vec::new();
+    run_with(
+        &[
+            "index".into(),
+            "--cwd".into(),
+            project_dir.display().to_string(),
+            "--database".into(),
+            db_path.display().to_string(),
+            "--cursor-home".into(),
+            home.display().to_string(),
+            "--json".into(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let result: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(result["indexed"], 2);
+
+    let db = Connection::open(&db_path).unwrap();
+    let dupe_text: String = db
+        .query_row(
+            "SELECT c.search_text FROM capsules c JOIN sessions s USING(source_id) WHERE s.native_id = 'c9734d21-8c01-4b3b-9846-8344219fcc3c'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(dupe_text.contains("real project copy"));
+}
