@@ -66,11 +66,11 @@ const HELP: &str = "\
 Tang 2.0 catalog
 
 Usage:
-  tang index [--all] [--cwd DIR] [--database PATH] [--codex-home PATH] [--grok-home PATH] [--opencode-home PATH] [--cursor-home PATH] [--claude-home PATH] [--antigravity-home PATH] [--openclaw-home PATH] [--json]
+  tang index [--all] [--embed] [--embed-model MODEL] [--embed-endpoint URL] [--cwd DIR] [--database PATH] [--codex-home PATH] [--grok-home PATH] [--opencode-home PATH] [--cursor-home PATH] [--claude-home PATH] [--antigravity-home PATH] [--openclaw-home PATH] [--json]
   tang browse [--directory TEXT] [--harness NAME]
   tang catalog sync [--cwd DIR] [--database PATH] [--catalog PATH] [--json]
-  tang recall [QUERY] [--label NAME] [--category NAME] [--harness NAME] [--limit N]
-               [--sort relevance|recent] [--include-unavailable] [--json] [--catalog PATH]
+  tang recall [QUERY] [--hybrid] [--embed-model MODEL] [--embed-endpoint URL] [--label NAME] [--category NAME] [--harness NAME] [--limit N]
+               [--sort relevance|recent] [--include-unavailable] [--json] [--catalog PATH] [--database PATH]
   tang label add|remove HANDLE LABEL [--catalog PATH]
   tang browse [--harness NAME] [--health STATE] [--since TS] [--until TS] [--cards] [--brief]
   tang search QUERY [--harness NAME] [--health STATE] [--since TS] [--until TS] [--sort relevance|recent]
@@ -88,6 +88,7 @@ Usage:
   tang room remove ROOM TARGET... [--database PATH] [--json]
   tang room list [--database PATH] [--json]
   tang room show ROOM [--database PATH] [--json]
+  tang room --suggest [--embed-model MODEL] [--database PATH] [--json]
   tang export bundle (ROOM | --sources TARGET...) [--out PATH] [--database PATH] [--json]
   tang wiki init [--dir PATH | --openclaw | --standalone] [--mode karpathy|obsidian] [--config PATH] [--json]
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
@@ -100,6 +101,12 @@ Recall searches the global catalog and does not open native logs. Search reads
 the project database. Join records a continuation only inside one project.
 Graph renders the Multiverse Map. Demo uses an in-memory graph and does not
 touch a database.
+
+`tang index --embed` stores local nomic-embed-text vectors through loopback
+Ollama only (default http://127.0.0.1:11434). `tang recall --hybrid` fuses
+FTS5 with those vectors and ranks by reciprocal rank fusion, not recency.
+Default `tang recall` and `tang search` stay pure FTS5 and never contact
+Ollama. `tang room --suggest` only reads room centroids and does not write.
 ";
 
 #[derive(Default)]
@@ -172,7 +179,28 @@ fn probe_store(root: &Path, sentinel: Option<&Path>) -> StorePresence {
 }
 
 fn index_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
-    let flags = parse_flags(args)?;
+    let flags = parse_index_flags(args)?;
+    let embed_endpoint = if flags.embed {
+        Some(crate::embed::parse_loopback_endpoint(
+            flags
+                .embed_endpoint
+                .as_deref()
+                .unwrap_or(crate::embed::DEFAULT_EMBED_ENDPOINT),
+        )?)
+    } else {
+        None
+    };
+    let explicit_store = flags.codex_home.is_some()
+        || flags.grok_home.is_some()
+        || flags.opencode_home.is_some()
+        || flags.cursor_home.is_some()
+        || flags.claude_home.is_some()
+        || flags.antigravity_home.is_some()
+        || flags.openclaw_home.is_some();
+    // `--embed` alone writes vectors for capsules already in the index. It does
+    // not scan native transcripts. Combine it with `--all` or a harness home to
+    // index first.
+    let embed_only = flags.embed && !flags.all && !explicit_store;
     let cwd = flags
         .cwd
         .clone()
@@ -181,96 +209,124 @@ fn index_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
     let database = index_path(&flags);
     let mut acc = IndexAccum::default();
 
-    if flags.all {
-        // Single WAL writer: ensure the database exists in WAL mode, then
-        // sequentially index every detected local harness store.
-        let _ = crate::index_store::open_project_database(&database)?;
-        index_all_stores(&flags, &project, &database, &mut acc);
-    } else {
-        let explicit = flags.codex_home.is_some()
-            || flags.grok_home.is_some()
-            || flags.opencode_home.is_some()
-            || flags.cursor_home.is_some()
-            || flags.claude_home.is_some()
-            || flags.antigravity_home.is_some()
-            || flags.openclaw_home.is_some();
-        if flags.codex_home.is_some() || !explicit {
-            let codex_home = flags.codex_home.clone().unwrap_or_else(default_codex_home);
-            let result = index_codex(&codex_home, &project, &database)?;
-            acc.add(
-                result.indexed,
-                result.deleted,
-                result.unchanged,
-                result.skipped,
-                result.warnings,
-            );
-        }
-        if let Some(grok_home) = &flags.grok_home {
-            let result = index_grok(grok_home, &project, &database)?;
-            acc.add(
-                result.indexed,
-                result.deleted,
-                result.unchanged,
-                result.skipped,
-                result.warnings,
-            );
-        }
-        if let Some(opencode_home) = &flags.opencode_home {
-            let result = index_opencode(opencode_home, &project, &database)?;
-            acc.add(
-                result.indexed,
-                result.deleted,
-                result.unchanged,
-                result.skipped,
-                result.warnings,
-            );
-        }
-        if let Some(cursor_home) = &flags.cursor_home {
-            let result = index_cursor(cursor_home, &project, &database)?;
-            acc.add(
-                result.indexed,
-                result.deleted,
-                result.unchanged,
-                result.skipped,
-                result.warnings,
-            );
-        }
-        if let Some(claude_home) = &flags.claude_home {
-            let result = index_claude(claude_home, &project, &database)?;
-            acc.add(
-                result.indexed,
-                result.deleted,
-                result.unchanged,
-                result.skipped,
-                result.warnings,
-            );
-        }
-        if let Some(antigravity_home) = &flags.antigravity_home {
-            let result = index_antigravity(antigravity_home, &project, &database)?;
-            acc.add(
-                result.indexed,
-                result.deleted,
-                result.unchanged,
-                result.skipped,
-                result.warnings,
-            );
-        }
-        if let Some(openclaw_home) = &flags.openclaw_home {
-            let result = index_openclaw(openclaw_home, &project, &database)?;
-            acc.add(
-                result.indexed,
-                result.deleted,
-                result.unchanged,
-                result.skipped,
-                result.warnings,
-            );
+    if !embed_only {
+        if flags.all {
+            // Single WAL writer: ensure the database exists in WAL mode, then
+            // sequentially index every detected local harness store.
+            let _ = crate::index_store::open_project_database(&database)?;
+            index_all_stores(&flags, &project, &database, &mut acc);
+        } else {
+            let explicit = flags.codex_home.is_some()
+                || flags.grok_home.is_some()
+                || flags.opencode_home.is_some()
+                || flags.cursor_home.is_some()
+                || flags.claude_home.is_some()
+                || flags.antigravity_home.is_some()
+                || flags.openclaw_home.is_some();
+            if flags.codex_home.is_some() || !explicit {
+                let codex_home = flags.codex_home.clone().unwrap_or_else(default_codex_home);
+                let result = index_codex(&codex_home, &project, &database)?;
+                acc.add(
+                    result.indexed,
+                    result.deleted,
+                    result.unchanged,
+                    result.skipped,
+                    result.warnings,
+                );
+            }
+            if let Some(grok_home) = &flags.grok_home {
+                let result = index_grok(grok_home, &project, &database)?;
+                acc.add(
+                    result.indexed,
+                    result.deleted,
+                    result.unchanged,
+                    result.skipped,
+                    result.warnings,
+                );
+            }
+            if let Some(opencode_home) = &flags.opencode_home {
+                let result = index_opencode(opencode_home, &project, &database)?;
+                acc.add(
+                    result.indexed,
+                    result.deleted,
+                    result.unchanged,
+                    result.skipped,
+                    result.warnings,
+                );
+            }
+            if let Some(cursor_home) = &flags.cursor_home {
+                let result = index_cursor(cursor_home, &project, &database)?;
+                acc.add(
+                    result.indexed,
+                    result.deleted,
+                    result.unchanged,
+                    result.skipped,
+                    result.warnings,
+                );
+            }
+            if let Some(claude_home) = &flags.claude_home {
+                let result = index_claude(claude_home, &project, &database)?;
+                acc.add(
+                    result.indexed,
+                    result.deleted,
+                    result.unchanged,
+                    result.skipped,
+                    result.warnings,
+                );
+            }
+            if let Some(antigravity_home) = &flags.antigravity_home {
+                let result = index_antigravity(antigravity_home, &project, &database)?;
+                acc.add(
+                    result.indexed,
+                    result.deleted,
+                    result.unchanged,
+                    result.skipped,
+                    result.warnings,
+                );
+            }
+            if let Some(openclaw_home) = &flags.openclaw_home {
+                let result = index_openclaw(openclaw_home, &project, &database)?;
+                acc.add(
+                    result.indexed,
+                    result.deleted,
+                    result.unchanged,
+                    result.skipped,
+                    result.warnings,
+                );
+            }
         }
     }
 
-    if database.is_file() {
+    if !embed_only && database.is_file() {
         let config = crate::config::load_config();
         let _ = crate::index_store::refresh_project_aliases(&database, &config)?;
     }
+
+    let embed_report = if flags.embed {
+        if !database.is_file() {
+            return Err(TangError::new(
+                "index-required",
+                "Tang has no global index to embed. Run tang index first.",
+            ));
+        }
+        let model = flags
+            .embed_model
+            .clone()
+            .unwrap_or_else(|| crate::embed::DEFAULT_EMBED_MODEL.to_string());
+        let endpoint = embed_endpoint.ok_or_else(|| {
+            TangError::new("invalid-argument", "--embed needs a loopback endpoint.")
+        })?;
+        let mut conn = crate::index_store::open_project_database(&database)?;
+        let embedder = crate::embed::OllamaEmbedder::new(endpoint, model.clone());
+        Some(crate::embed::embed_capsules(
+            &mut conn,
+            &model,
+            crate::embed::known_model_dims(&model),
+            &embedder,
+        )?)
+    } else {
+        None
+    };
 
     let result = CodexIndexResult {
         indexed: acc.indexed,
@@ -280,14 +336,24 @@ fn index_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         warnings: acc.warnings,
     };
     if flags.json {
-        writeln!(stdout, "{}", index_json(&result, &acc.failed_stores)).map_err(io_error)?;
-    } else {
         writeln!(
             stdout,
-            "Indexed {} sessions, unchanged {}, deleted {}, skipped {}.",
-            result.indexed, result.unchanged, result.deleted, result.skipped
+            "{}",
+            index_json(&result, &acc.failed_stores, embed_report.as_ref())
         )
         .map_err(io_error)?;
+    } else {
+        if !embed_only {
+            writeln!(
+                stdout,
+                "Indexed {} sessions, unchanged {}, deleted {}, skipped {}.",
+                result.indexed, result.unchanged, result.deleted, result.skipped
+            )
+            .map_err(io_error)?;
+        }
+        if let Some(report) = &embed_report {
+            write!(stdout, "{}", report.render()).map_err(io_error)?;
+        }
     }
     for warning in &result.warnings {
         let _ = writeln!(std::io::stderr(), "warning: {warning}");
@@ -501,8 +567,12 @@ fn default_opencode_home() -> PathBuf {
         .join("opencode")
 }
 
-fn index_json(result: &CodexIndexResult, failed_stores: &[String]) -> String {
-    compact(&json!({
+fn index_json(
+    result: &CodexIndexResult,
+    failed_stores: &[String],
+    embed: Option<&crate::embed::EmbedReport>,
+) -> String {
+    let mut payload = json!({
         "deleted": result.deleted,
         "failed_stores": failed_stores,
         "indexed": result.indexed,
@@ -510,7 +580,18 @@ fn index_json(result: &CodexIndexResult, failed_stores: &[String]) -> String {
         "unchanged": result.unchanged,
         "skipped": result.skipped,
         "warnings": result.warnings,
-    }))
+    });
+    if let Some(report) = embed {
+        payload["embed"] = json!({
+            "deleted": report.deleted,
+            "dims": report.dims,
+            "embedded": report.embedded,
+            "model": report.model,
+            "replaced": report.replaced,
+            "skipped": report.skipped,
+        });
+    }
+    compact(&payload)
 }
 
 fn stats_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
@@ -946,7 +1027,7 @@ fn catalog_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
 }
 
 fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
-    let flags = parse_flags(args)?;
+    let flags = parse_recall_flags(args)?;
     if flags.query.as_deref().unwrap_or("").trim().is_empty()
         && flags.label.is_none()
         && flags.category.is_none()
@@ -960,6 +1041,9 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
     let sort = crate::discovery::SortMode::parse_opt(flags.sort.as_deref())?;
     let query = flags.query.clone().unwrap_or_default();
     let limit = flags.limit.unwrap_or(20);
+    if flags.hybrid {
+        return recall_hybrid(&flags, &query, limit, sort, stdout);
+    }
     if flags.label.is_none() && flags.category.is_none() {
         let database = index_path(&flags);
         if !database.is_file() {
@@ -1051,6 +1135,91 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+fn recall_hybrid(
+    flags: &Flags,
+    query: &str,
+    limit: i64,
+    sort: crate::discovery::SortMode,
+    stdout: &mut dyn Write,
+) -> Result<()> {
+    if matches!(sort, crate::discovery::SortMode::Recent) {
+        return Err(TangError::new(
+            "hybrid-sort-conflict",
+            "--hybrid ranks by fused score only and cannot be combined with --sort recent.",
+        ));
+    }
+    if flags.label.is_some() || flags.category.is_some() || flags.harness.is_some() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "--hybrid searches the project index and cannot be combined with --label, --category, or --harness.",
+        ));
+    }
+    let database = index_path(flags);
+    if !database.is_file() {
+        return Err(TangError::new(
+            "index-required",
+            "Tang has no global index. Run tang index.",
+        ));
+    }
+    let index = open_project_readonly(&database)?;
+    let model = flags
+        .embed_model
+        .clone()
+        .unwrap_or_else(|| crate::embed::DEFAULT_EMBED_MODEL.to_string());
+    // Missing embeddings must fail before any socket is opened.
+    if !crate::embed::has_current_embeddings(&index, &model)? {
+        return Err(TangError::new(
+            "embeddings-required",
+            "No current embeddings for this model. Run tang index --embed. Hybrid recall does not fall back to FTS.",
+        ));
+    }
+    let endpoint = crate::embed::parse_loopback_endpoint(
+        flags
+            .embed_endpoint
+            .as_deref()
+            .unwrap_or(crate::embed::DEFAULT_EMBED_ENDPOINT),
+    )?;
+    let embedder = crate::embed::OllamaEmbedder::new(endpoint, model.clone());
+    let hits = crate::embed::hybrid_recall(&index, query, limit, &model, &embedder)?;
+    if flags.json {
+        let results: Vec<Value> = hits
+            .iter()
+            .map(|hit| {
+                json!({
+                    "catalog_handle": hit.handle,
+                    "category": "other",
+                    "directory": hit.directory,
+                    "harness": hit.harness,
+                    "labels": [],
+                    "project_display": hit.directory,
+                    "project_handle": hit.handle,
+                    "source_id": hit.source_id,
+                    "summary": hit.summary,
+                    "title": hit.title,
+                })
+            })
+            .collect();
+        writeln!(
+            stdout,
+            "{}",
+            compact(&json!({
+                "query": flags.query,
+                "result_count": results.len(),
+                "results": results,
+                "schema_version": 1,
+            }))
+        )
+        .map_err(io_error)?;
+    } else if hits.is_empty() {
+        writeln!(stdout, "No matching sessions.").map_err(io_error)?;
+    } else {
+        for hit in &hits {
+            writeln!(stdout, "{}\t{}\t{}", hit.handle, hit.harness, hit.title).map_err(io_error)?;
+        }
+    }
+    Ok(())
+}
+
 struct Flags {
     catalog: Option<PathBuf>,
     database: Option<PathBuf>,
@@ -1089,22 +1258,45 @@ struct Flags {
     exclude_current: bool,
     force: bool,
     clear: bool,
+    embed: bool,
+    hybrid: bool,
+    embed_endpoint: Option<String>,
+    embed_model: Option<String>,
     positionals: Vec<String>,
 }
 
+enum EmbedFlagPolicy {
+    Forbid,
+    Index,
+    Recall,
+}
+
 fn parse_flags(args: &[String]) -> Result<Flags> {
-    parse_flags_mode(args, true, false)
+    parse_flags_mode(args, true, false, EmbedFlagPolicy::Forbid)
+}
+
+fn parse_index_flags(args: &[String]) -> Result<Flags> {
+    parse_flags_mode(args, true, false, EmbedFlagPolicy::Index)
+}
+
+fn parse_recall_flags(args: &[String]) -> Result<Flags> {
+    parse_flags_mode(args, true, false, EmbedFlagPolicy::Recall)
 }
 
 fn parse_flags_with(args: &[String], allow_positional: bool) -> Result<Flags> {
-    parse_flags_mode(args, allow_positional, false)
+    parse_flags_mode(args, allow_positional, false, EmbedFlagPolicy::Forbid)
 }
 
 fn parse_flags_many(args: &[String]) -> Result<Flags> {
-    parse_flags_mode(args, true, true)
+    parse_flags_mode(args, true, true, EmbedFlagPolicy::Forbid)
 }
 
-fn parse_flags_mode(args: &[String], allow_positional: bool, allow_many: bool) -> Result<Flags> {
+fn parse_flags_mode(
+    args: &[String],
+    allow_positional: bool,
+    allow_many: bool,
+    embed_policy: EmbedFlagPolicy,
+) -> Result<Flags> {
     let mut flags = Flags {
         catalog: None,
         database: None,
@@ -1143,6 +1335,10 @@ fn parse_flags_mode(args: &[String], allow_positional: bool, allow_many: bool) -
         exclude_current: false,
         force: false,
         clear: false,
+        embed: false,
+        hybrid: false,
+        embed_endpoint: None,
+        embed_model: None,
         positionals: Vec::new(),
     };
     let mut index = 0;
@@ -1172,6 +1368,14 @@ fn parse_flags_mode(args: &[String], allow_positional: bool, allow_many: bool) -
             flags.force = true;
         } else if arg == "--clear" {
             flags.clear = true;
+        } else if arg == "--embed" {
+            flags.embed = true;
+        } else if arg == "--hybrid" {
+            flags.hybrid = true;
+        } else if let Some(value) = flag_value(args, &mut index, "--embed-endpoint")? {
+            flags.embed_endpoint = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--embed-model")? {
+            flags.embed_model = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--codex-home")? {
             flags.codex_home = Some(PathBuf::from(value));
         } else if let Some(value) = flag_value(args, &mut index, "--grok-home")? {
@@ -1255,7 +1459,54 @@ fn parse_flags_mode(args: &[String], allow_positional: bool, allow_many: bool) -
         }
         index += 1;
     }
+    enforce_embed_policy(&flags, embed_policy)?;
     Ok(flags)
+}
+
+fn enforce_embed_policy(flags: &Flags, policy: EmbedFlagPolicy) -> Result<()> {
+    match policy {
+        EmbedFlagPolicy::Forbid => {
+            if flags.embed
+                || flags.hybrid
+                || flags.embed_endpoint.is_some()
+                || flags.embed_model.is_some()
+            {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "Use tang index --embed or tang recall --hybrid for embedding features.",
+                ));
+            }
+        }
+        EmbedFlagPolicy::Index => {
+            if flags.hybrid {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "--hybrid is only valid on tang recall.",
+                ));
+            }
+            if !flags.embed && (flags.embed_endpoint.is_some() || flags.embed_model.is_some()) {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "--embed-endpoint and --embed-model require --embed.",
+                ));
+            }
+        }
+        EmbedFlagPolicy::Recall => {
+            if flags.embed {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "--embed is only valid on tang index.",
+                ));
+            }
+            if !flags.hybrid && (flags.embed_endpoint.is_some() || flags.embed_model.is_some()) {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "--embed-endpoint and --embed-model require --hybrid.",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn flag_value(args: &[String], index: &mut usize, name: &str) -> Result<Option<String>> {
@@ -1496,10 +1747,14 @@ Usage:
   tang room remove ROOM TARGET... [--database PATH] [--json]
   tang room list [--database PATH] [--json]
   tang room show ROOM [--database PATH] [--json]
+  tang room --suggest [--embed-model MODEL] [--database PATH] [--json]
 
 Notes:
   - Targets accept a globally unique source_id, project-qualified <wing>/<HANDLE>, or unambiguous bare HANDLE.
   - Rooms are many-to-many topic groupings and never create continuation_edges.
+  - `tang room --suggest` is strictly read-only. It proposes room tags from
+    centroids, flags members that drift, and lists emerging clusters. It does
+    not insert, update, or delete rows, and it does not call Ollama.
 ";
 
 const EXPORT_HELP: &str = "\
@@ -1776,9 +2031,20 @@ fn wiki_lint_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
 struct RoomFlags {
     database: Option<PathBuf>,
     description: Option<String>,
+    embed_model: Option<String>,
     json: bool,
     help: bool,
     positionals: Vec<String>,
+}
+
+fn reject_room_embed_model(flags: &RoomFlags) -> Result<()> {
+    if flags.embed_model.is_some() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "--embed-model is only valid with tang room --suggest.",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_room_flags(args: &[String]) -> Result<RoomFlags> {
@@ -1794,6 +2060,8 @@ fn parse_room_flags(args: &[String]) -> Result<RoomFlags> {
             flags.database = Some(PathBuf::from(value));
         } else if let Some(value) = flag_value(args, &mut index, "--description")? {
             flags.description = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--embed-model")? {
+            flags.embed_model = Some(value);
         } else if arg.starts_with('-') {
             return Err(TangError::new(
                 "unknown-flag",
@@ -1819,6 +2087,7 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         "add" => {
             let flags = parse_room_flags(&args[1..])?;
+            reject_room_embed_model(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());
@@ -1848,6 +2117,7 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         "remove" => {
             let flags = parse_room_flags(&args[1..])?;
+            reject_room_embed_model(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());
@@ -1878,6 +2148,7 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         "list" => {
             let flags = parse_room_flags(&args[1..])?;
+            reject_room_embed_model(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());
@@ -1897,8 +2168,40 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             }
             Ok(())
         }
+        "suggest" | "--suggest" => {
+            let flags = parse_room_flags(&args[1..])?;
+            if flags.help {
+                writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
+                return Ok(());
+            }
+            if let Some(extra) = flags.positionals.first() {
+                return Err(TangError::new(
+                    "unexpected-argument",
+                    format!("Unexpected argument {extra}."),
+                ));
+            }
+            if flags.description.is_some() {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "tang room --suggest does not take --description.",
+                ));
+            }
+            let database = flags.database.unwrap_or_else(global_index_path);
+            let model = flags
+                .embed_model
+                .unwrap_or_else(|| crate::embed::DEFAULT_EMBED_MODEL.to_string());
+            let conn = open_project_readonly(&database)?;
+            let report = crate::embed::suggest_rooms(&conn, &model)?;
+            if flags.json {
+                writeln!(stdout, "{}", crate::embed::suggest_json(&report)).map_err(io_error)?;
+            } else {
+                write!(stdout, "{}", crate::embed::render_suggest(&report)).map_err(io_error)?;
+            }
+            Ok(())
+        }
         "show" => {
             let flags = parse_room_flags(&args[1..])?;
+            reject_room_embed_model(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());
@@ -1926,7 +2229,9 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         other => Err(TangError::new(
             "unknown-command",
-            format!("Unknown room subcommand '{other}'. Use tang room add|remove|list|show."),
+            format!(
+                "Unknown room subcommand '{other}'. Use tang room add|remove|list|show|--suggest."
+            ),
         )),
     }
 }

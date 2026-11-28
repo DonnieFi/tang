@@ -1,0 +1,1614 @@
+//! Opt-in local embeddings and in-process hybrid recall.
+//!
+//! `tang index --embed` stores little-endian f32 vectors from a loopback
+//! Ollama server in `capsule_embeddings`. Default `tang recall` / `tang search`
+//! never call this module, never open a socket, and never read `OLLAMA_HOST`.
+//! The only override for the endpoint is `--embed-endpoint`, which still has
+//! to be loopback. There is no remote escape hatch.
+//!
+//! The canonical document string is the display title (custom title when set,
+//! otherwise the session title) plus the cleaned capsule `search_text`, with
+//! the nomic-embed-text retrieval prefixes. Native transcripts are not read.
+
+use crate::discovery::{self, IndexRecall};
+use crate::error::{storage, Result, TangError};
+use crate::timeutil::rfc3339_now;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::time::Duration;
+
+pub const DEFAULT_EMBED_ENDPOINT: &str = "http://127.0.0.1:11434";
+pub const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
+pub const NOMIC_EMBED_DIMS: usize = 768;
+pub const DOCUMENT_EMBED_PREFIX: &str = "search_document: ";
+pub const QUERY_EMBED_PREFIX: &str = "search_query: ";
+
+/// Frozen from the tang-8ry.2 tuning split only.
+///
+/// Tuning query ids: q01, q02, q03, q04, q05, q11, q12, q13, q14, q15, q21,
+/// q22, q26, q27. Objective (pre-registered, held-out queries not consulted):
+/// maximize paraphrase Hit@5, then exact Hit@5, then superseded-decision
+/// Hit@5, subject to zero negative-control false positives and zero forbidden
+/// ids in the top 5. Ties prefer the higher cosine floor, then the smaller
+/// vector budget, then the smaller FTS budget, then `RRF_K` nearest 60.
+/// That objective selects paraphrase 5/5 (FTS was 3/5), exact 5/5, superseded
+/// 2/2, with zero tuning negative false positives and zero forbidden ids.
+/// The sweep lives in `frozen_constants_match_tuning_split_objective`.
+pub const FTS_CANDIDATE_BUDGET: usize = 5;
+pub const VEC_CANDIDATE_BUDGET: usize = 2;
+pub const COSINE_FLOOR: f32 = 0.645;
+/// Standard Reciprocal Rank Fusion constant (Cormack, Clarke, Buettcher).
+pub const RRF_K: f64 = 60.0;
+
+/// Propose a room when a non-member's cosine to the room centroid is at least this.
+pub const SUGGEST_MIN_COSINE: f32 = 0.55;
+/// Flag drift when a member's leave-one-out centroid cosine is strictly below this.
+pub const DRIFT_MAX_COSINE: f32 = 0.35;
+/// Single-link threshold for emerging clusters among sessions that belong to no room.
+pub const CLUSTER_MIN_COSINE: f32 = 0.80;
+
+const MAX_HTTP_RESPONSE: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedEndpoint {
+    pub origin: String,
+    pub host_header: String,
+    pub addr: SocketAddr,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FusionParams {
+    pub fts_candidate_budget: usize,
+    pub vec_candidate_budget: usize,
+    pub cosine_floor: f32,
+    pub rrf_k: f64,
+}
+
+impl Default for FusionParams {
+    fn default() -> Self {
+        Self {
+            fts_candidate_budget: FTS_CANDIDATE_BUDGET,
+            vec_candidate_budget: VEC_CANDIDATE_BUDGET,
+            cosine_floor: COSINE_FLOOR,
+            rrf_k: RRF_K,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedReport {
+    pub embedded: usize,
+    pub replaced: usize,
+    pub skipped: usize,
+    pub deleted: usize,
+    pub model: String,
+    pub dims: usize,
+}
+
+impl EmbedReport {
+    pub fn render(&self) -> String {
+        format!(
+            "Embedded {} sessions, replaced {}, skipped {}, deleted {} stale embeddings (model {}).\n",
+            self.embedded, self.replaced, self.skipped, self.deleted, self.model
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomSuggestion {
+    pub source_id: String,
+    pub room: String,
+    pub cosine: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomDrift {
+    pub source_id: String,
+    pub room: String,
+    pub cosine: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmergingCluster {
+    pub members: Vec<String>,
+    pub min_cosine: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomSuggestReport {
+    pub model: String,
+    pub suggestions: Vec<RoomSuggestion>,
+    pub drift: Vec<RoomDrift>,
+    pub emerging_clusters: Vec<EmergingCluster>,
+}
+
+#[derive(Debug, Clone)]
+struct EmbedInput {
+    source_id: String,
+    text: String,
+    fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
+struct ExistingEmbedding {
+    dims: usize,
+    fingerprint: String,
+    blob: Vec<u8>,
+}
+
+struct PendingEmbed {
+    source_id: String,
+    text: String,
+    fingerprint: String,
+    had_row: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AlignedEmbedding {
+    source_id: String,
+    unit: Vec<f32>,
+}
+
+pub trait TextEmbedder {
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+}
+
+pub struct OllamaEmbedder {
+    endpoint: EmbedEndpoint,
+    model: String,
+    timeout: Duration,
+}
+
+impl OllamaEmbedder {
+    pub fn new(endpoint: EmbedEndpoint, model: impl Into<String>) -> Self {
+        Self::with_timeout(endpoint, model, Duration::from_secs(120))
+    }
+
+    pub fn with_timeout(
+        endpoint: EmbedEndpoint,
+        model: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            endpoint,
+            model: model.into(),
+            timeout,
+        }
+    }
+}
+
+impl TextEmbedder for OllamaEmbedder {
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = serde_json::to_vec(&json!({
+            "model": self.model,
+            "input": texts,
+        }))
+        .map_err(|error| {
+            TangError::new(
+                "invalid-embedding",
+                format!("Could not encode embed request: {error}"),
+            )
+        })?;
+        let response = http_post(&self.endpoint, "/api/embed", &body, self.timeout)?;
+        let parsed: Value = serde_json::from_slice(&response).map_err(|error| {
+            embed_unavailable(format!(
+                "Ollama at {} returned invalid JSON: {error}",
+                self.endpoint.origin
+            ))
+        })?;
+        let rows = parsed
+            .get("embeddings")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                embed_unavailable(format!(
+                    "Ollama at {} returned no embeddings array.",
+                    self.endpoint.origin
+                ))
+            })?;
+        if rows.len() != texts.len() {
+            return Err(TangError::new(
+                "invalid-embedding",
+                format!(
+                    "Ollama returned {} embeddings for {} inputs.",
+                    rows.len(),
+                    texts.len()
+                ),
+            ));
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let values = json_embedding(row)?;
+            validate_embedding(&values, None)?;
+            out.push(values);
+        }
+        Ok(out)
+    }
+}
+
+pub fn known_model_dims(model: &str) -> Option<usize> {
+    match model.strip_suffix(":latest").unwrap_or(model) {
+        "nomic-embed-text" => Some(NOMIC_EMBED_DIMS),
+        _ => None,
+    }
+}
+
+pub fn resolve_display_title(custom: Option<&str>, title: &str) -> String {
+    if let Some(custom) = custom {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    title.trim().to_string()
+}
+
+pub fn document_embed_text(display_title: &str, search_text: &str) -> String {
+    format!("{DOCUMENT_EMBED_PREFIX}{display_title}\n{search_text}")
+}
+
+pub fn query_embed_text(query: &str) -> String {
+    format!("{QUERY_EMBED_PREFIX}{query}")
+}
+
+/// Accept only `http://127.0.0.1`, `http://localhost`, and `http://[::1]`,
+/// with an optional port and an optional trailing slash. DNS names, link-local,
+/// and other addresses are refused. `localhost` is connected as `127.0.0.1`
+/// with no resolver call.
+pub fn parse_loopback_endpoint(raw: &str) -> Result<EmbedEndpoint> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return Err(endpoint_refused(trimmed));
+    };
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '@' | '?' | '#' | '\\'))
+    {
+        return Err(endpoint_refused(trimmed));
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    if !path.is_empty() || authority.is_empty() {
+        return Err(endpoint_refused(trimmed));
+    }
+    let (host, port) = split_host_port(authority).map_err(|_| endpoint_refused(trimmed))?;
+    let (normalized, addr_ip) = match host.as_str() {
+        "127.0.0.1" => ("127.0.0.1", std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        "localhost" => ("localhost", std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        "::1" => ("::1", std::net::IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        _ => return Err(endpoint_refused(trimmed)),
+    };
+    if !(1..=65535).contains(&port) {
+        return Err(endpoint_refused(trimmed));
+    }
+    let addr = SocketAddr::new(addr_ip, port);
+    let origin = if normalized == "::1" {
+        format!("http://[::1]:{port}")
+    } else {
+        format!("http://{normalized}:{port}")
+    };
+    let host_header = if normalized == "::1" {
+        format!("[::1]:{port}")
+    } else {
+        format!("{normalized}:{port}")
+    };
+    Ok(EmbedEndpoint {
+        origin,
+        host_header,
+        addr,
+    })
+}
+
+fn split_host_port(authority: &str) -> std::result::Result<(String, u16), ()> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or(())?;
+        if host.is_empty() || host.contains('%') {
+            return Err(());
+        }
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            if port_str.is_empty() {
+                return Err(());
+            }
+            parse_port(port_str)?
+        } else if after.is_empty() {
+            80
+        } else {
+            return Err(());
+        };
+        return Ok((host.to_ascii_lowercase(), port));
+    }
+    if authority.contains(':') {
+        let (host, port_str) = authority.rsplit_once(':').ok_or(())?;
+        if host.is_empty() || port_str.is_empty() || host.contains(':') {
+            return Err(());
+        }
+        return Ok((host.to_ascii_lowercase(), parse_port(port_str)?));
+    }
+    Ok((authority.to_ascii_lowercase(), 80))
+}
+
+fn parse_port(raw: &str) -> std::result::Result<u16, ()> {
+    if raw.is_empty() || !raw.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(());
+    }
+    raw.parse::<u16>().map_err(|_| ())
+}
+
+pub fn validate_embedding(values: &[f32], expected_dims: Option<usize>) -> Result<()> {
+    if values.is_empty() {
+        return Err(TangError::new(
+            "invalid-embedding",
+            "Embedding vector is empty.",
+        ));
+    }
+    if let Some(dims) = expected_dims {
+        if values.len() != dims {
+            return Err(TangError::new(
+                "invalid-embedding",
+                format!(
+                    "Embedding dimension {} does not match expected {dims}.",
+                    values.len()
+                ),
+            ));
+        }
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(TangError::new(
+            "invalid-embedding",
+            "Embedding vector contains a non-finite value.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn encode_f32_le(values: &[f32]) -> Result<Vec<u8>> {
+    validate_embedding(values, None)?;
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
+}
+
+pub fn decode_f32_le(bytes: &[u8], dims: usize) -> Result<Vec<f32>> {
+    if dims == 0 || bytes.len() != dims.saturating_mul(4) {
+        return Err(TangError::new(
+            "invalid-embedding",
+            format!(
+                "Embedding blob length {} does not match dims {dims}.",
+                bytes.len()
+            ),
+        ));
+    }
+    let mut values = Vec::with_capacity(dims);
+    for chunk in bytes.chunks_exact(4) {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(chunk);
+        values.push(f32::from_le_bytes(buf));
+    }
+    validate_embedding(&values, Some(dims))?;
+    Ok(values)
+}
+
+pub fn embed_capsules(
+    conn: &mut Connection,
+    model: &str,
+    dims_hint: Option<usize>,
+    embedder: &dyn TextEmbedder,
+) -> Result<EmbedReport> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "Embed model name must not be empty.",
+        ));
+    }
+    let inputs = load_embed_inputs(conn)?;
+    let existing = load_existing_embeddings(conn, model)?;
+    let mut hint = dims_hint.or_else(|| consistent_dims(&existing));
+    let mut skipped = 0usize;
+    let mut pending: Vec<PendingEmbed> = Vec::new();
+    let mut deferred: Vec<PendingEmbed> = Vec::new();
+
+    for input in inputs {
+        let had_row = existing.contains_key(&input.source_id);
+        let current = had_row
+            && existing.get(&input.source_id).is_some_and(|row| {
+                let blob_ok = row.dims > 0 && row.blob.len() == row.dims.saturating_mul(4);
+                blob_ok && row.fingerprint == input.fingerprint
+            });
+        let stored_dims = existing
+            .get(&input.source_id)
+            .map(|row| row.dims)
+            .unwrap_or(0);
+        if current {
+            if let Some(expected) = hint {
+                if stored_dims == expected {
+                    skipped += 1;
+                    continue;
+                }
+            } else {
+                deferred.push(PendingEmbed {
+                    source_id: input.source_id,
+                    text: input.text,
+                    fingerprint: input.fingerprint,
+                    had_row: true,
+                });
+                continue;
+            }
+        }
+        pending.push(PendingEmbed {
+            source_id: input.source_id,
+            text: input.text,
+            fingerprint: input.fingerprint,
+            had_row,
+        });
+    }
+
+    if hint.is_none() && pending.is_empty() && !deferred.is_empty() {
+        pending.push(deferred.remove(0));
+    }
+
+    let mut writes: Vec<(PendingEmbed, Vec<f32>)> = Vec::new();
+    if !pending.is_empty() {
+        let vectors = embed_pending(embedder, &pending, hint)?;
+        if hint.is_none() {
+            hint = vectors.first().map(Vec::len);
+        }
+        let expected = hint;
+        for (item, vector) in pending.into_iter().zip(vectors) {
+            validate_embedding(&vector, expected)?;
+            writes.push((item, vector));
+        }
+    }
+
+    if !deferred.is_empty() {
+        let learned = hint.ok_or_else(|| {
+            TangError::new(
+                "invalid-embedding",
+                "Could not determine embedding dimensions.",
+            )
+        })?;
+        let mut still_needed = Vec::new();
+        for item in deferred {
+            let stored_dims = existing
+                .get(&item.source_id)
+                .map(|row| row.dims)
+                .unwrap_or(0);
+            if stored_dims == learned {
+                skipped += 1;
+            } else {
+                still_needed.push(item);
+            }
+        }
+        if !still_needed.is_empty() {
+            let vectors = embed_pending(embedder, &still_needed, Some(learned))?;
+            for (item, vector) in still_needed.into_iter().zip(vectors) {
+                validate_embedding(&vector, Some(learned))?;
+                writes.push((item, vector));
+            }
+        }
+    }
+
+    let dims = hint.unwrap_or(0);
+    let stamp = rfc3339_now();
+    let tx = conn.transaction().map_err(storage)?;
+    let deleted = tx
+        .execute(
+            "DELETE FROM capsule_embeddings
+             WHERE source_id NOT IN (SELECT source_id FROM capsules)",
+            [],
+        )
+        .map_err(storage)?;
+    let mut embedded = 0usize;
+    let mut replaced = 0usize;
+    for (item, vector) in writes {
+        let blob = encode_f32_le(&vector)?;
+        tx.execute(
+            "INSERT INTO capsule_embeddings(
+                source_id, model, dims, capsule_fingerprint, vec, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source_id, model) DO UPDATE SET
+                dims = excluded.dims,
+                capsule_fingerprint = excluded.capsule_fingerprint,
+                vec = excluded.vec,
+                updated_at = excluded.updated_at",
+            rusqlite::params![
+                item.source_id,
+                model,
+                i64::try_from(vector.len()).unwrap_or(i64::MAX),
+                item.fingerprint,
+                blob,
+                stamp
+            ],
+        )
+        .map_err(storage)?;
+        if item.had_row {
+            replaced += 1;
+        } else {
+            embedded += 1;
+        }
+    }
+    tx.commit().map_err(storage)?;
+    Ok(EmbedReport {
+        embedded,
+        replaced,
+        skipped,
+        deleted,
+        model: model.to_string(),
+        dims,
+    })
+}
+
+fn embed_pending(
+    embedder: &dyn TextEmbedder,
+    pending: &[PendingEmbed],
+    expected_dims: Option<usize>,
+) -> Result<Vec<Vec<f32>>> {
+    const BATCH: usize = 16;
+    let mut vectors = Vec::with_capacity(pending.len());
+    for chunk in pending.chunks(BATCH) {
+        let texts: Vec<String> = chunk.iter().map(|item| item.text.clone()).collect();
+        let mut got = embedder.embed_batch(&texts)?;
+        if got.len() != chunk.len() {
+            return Err(TangError::new(
+                "invalid-embedding",
+                format!(
+                    "Embedder returned {} vectors for {} texts.",
+                    got.len(),
+                    chunk.len()
+                ),
+            ));
+        }
+        for vector in &got {
+            validate_embedding(vector, expected_dims)?;
+        }
+        vectors.append(&mut got);
+    }
+    Ok(vectors)
+}
+
+pub fn has_current_embeddings(conn: &Connection, model: &str) -> Result<bool> {
+    Ok(!load_aligned_embeddings(conn, model)?.is_empty())
+}
+
+pub fn hybrid_recall(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+    model: &str,
+    embedder: &dyn TextEmbedder,
+) -> Result<Vec<IndexRecall>> {
+    hybrid_recall_with_params(conn, query, limit, model, embedder, FusionParams::default())
+}
+
+pub fn hybrid_recall_with_params(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+    model: &str,
+    embedder: &dyn TextEmbedder,
+    params: FusionParams,
+) -> Result<Vec<IndexRecall>> {
+    let aligned = load_aligned_embeddings(conn, model)?;
+    if aligned.is_empty() {
+        return Err(embeddings_required());
+    }
+    let text = query_embed_text(query);
+    let mut vectors = embedder.embed_batch(&[text])?;
+    let vector = vectors.pop().ok_or_else(|| {
+        TangError::new(
+            "invalid-embedding",
+            "Embedder returned no vector for the query.",
+        )
+    })?;
+    if !vectors.is_empty() {
+        return Err(TangError::new(
+            "invalid-embedding",
+            "Embedder returned more than one query vector.",
+        ));
+    }
+    validate_embedding(&vector, known_model_dims(model))?;
+    recall_aligned(conn, query, &vector, limit, params, &aligned)
+}
+
+/// In-process fusion. The query vector is already in memory; this does not
+/// open a socket. `conn` is read for FTS candidates and row metadata only.
+pub fn hybrid_recall_with_query_vector(
+    conn: &Connection,
+    query: &str,
+    query_vector: &[f32],
+    limit: i64,
+    model: &str,
+    params: FusionParams,
+) -> Result<Vec<IndexRecall>> {
+    let aligned = load_aligned_embeddings(conn, model)?;
+    if aligned.is_empty() {
+        return Err(embeddings_required());
+    }
+    validate_embedding(query_vector, Some(aligned[0].unit.len()))?;
+    recall_aligned(conn, query, query_vector, limit, params, &aligned)
+}
+
+fn recall_aligned(
+    conn: &Connection,
+    query: &str,
+    query_vector: &[f32],
+    limit: i64,
+    params: FusionParams,
+    aligned: &[AlignedEmbedding],
+) -> Result<Vec<IndexRecall>> {
+    let views: Vec<AlignedView<'_>> = aligned
+        .iter()
+        .map(|row| AlignedView {
+            source_id: row.source_id.as_str(),
+            unit: row.unit.as_slice(),
+        })
+        .collect();
+    fuse_recall(conn, query, query_vector, limit, params, &views)
+}
+
+pub fn fuse_recall(
+    conn: &Connection,
+    query: &str,
+    query_vector: &[f32],
+    limit: i64,
+    params: FusionParams,
+    aligned: &[AlignedView<'_>],
+) -> Result<Vec<IndexRecall>> {
+    if !(1..=100).contains(&limit) {
+        return Err(TangError::new(
+            "invalid-limit",
+            "Recall limit must be between 1 and 100.",
+        ));
+    }
+    if params.rrf_k <= 0.0 || !params.rrf_k.is_finite() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "RRF_K must be a positive finite number.",
+        ));
+    }
+    let fts_limit = i64::try_from(params.fts_candidate_budget.clamp(1, 100)).unwrap_or(100);
+    let fts =
+        discovery::recall_index_sorted(conn, query, fts_limit, discovery::SortMode::Relevance)?;
+    let fts_ids: Vec<String> = fts.into_iter().map(|hit| hit.source_id).collect();
+    let shortlist = cosine_shortlist(
+        query_vector,
+        aligned,
+        params.cosine_floor,
+        params.vec_candidate_budget,
+    );
+    let vec_ids: Vec<String> = shortlist.into_iter().map(|(id, _)| id).collect();
+    let fused = reciprocal_rank_fusion(&fts_ids, &vec_ids, params.rrf_k);
+    let keep = usize::try_from(limit).unwrap_or(0);
+    let ids: Vec<String> = fused.into_iter().take(keep).map(|(id, _)| id).collect();
+    hydrate_recalls(conn, &ids)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AlignedView<'a> {
+    pub source_id: &'a str,
+    pub unit: &'a [f32],
+}
+
+pub fn cosine_shortlist(
+    query_vector: &[f32],
+    docs: &[AlignedView<'_>],
+    floor: f32,
+    budget: usize,
+) -> Vec<(String, f32)> {
+    if budget == 0 || query_vector.is_empty() {
+        return Vec::new();
+    }
+    let query_unit = l2_normalize(query_vector);
+    let mut scored = Vec::new();
+    for doc in docs {
+        if doc.unit.len() != query_unit.len() {
+            continue;
+        }
+        let score = dot(&query_unit, doc.unit);
+        if score >= floor {
+            scored.push((doc.source_id.to_string(), score));
+        }
+    }
+    scored.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    scored.truncate(budget);
+    scored
+}
+
+/// Unit-vector shortlist used by the scale test. `query_unit` and `docs`
+/// must already be L2-normalized. Score is the dot product (cosine).
+pub fn cosine_shortlist_unit(
+    query_unit: &[f32],
+    docs: &[(String, Vec<f32>)],
+    floor: f32,
+    budget: usize,
+) -> Vec<(String, f32)> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let mut scored = Vec::new();
+    for (source_id, vector) in docs {
+        if vector.len() != query_unit.len() {
+            continue;
+        }
+        let score = dot(query_unit, vector);
+        if score >= floor {
+            scored.push((source_id.clone(), score));
+        }
+    }
+    scored.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    scored.truncate(budget);
+    scored
+}
+
+pub fn reciprocal_rank_fusion(
+    fts_ids: &[String],
+    vec_ids: &[String],
+    rrf_k: f64,
+) -> Vec<(String, f64)> {
+    let mut scores: BTreeMap<String, f64> = BTreeMap::new();
+    for (rank, source_id) in fts_ids.iter().enumerate() {
+        let score = 1.0 / (rrf_k + (rank + 1) as f64);
+        *scores.entry(source_id.clone()).or_default() += score;
+    }
+    for (rank, source_id) in vec_ids.iter().enumerate() {
+        let score = 1.0 / (rrf_k + (rank + 1) as f64);
+        *scores.entry(source_id.clone()).or_default() += score;
+    }
+    let mut rows: Vec<(String, f64)> = scores.into_iter().collect();
+    rows.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    rows
+}
+
+pub fn suggest_rooms(conn: &Connection, model: &str) -> Result<RoomSuggestReport> {
+    let aligned = load_aligned_embeddings(conn, model)?;
+    if aligned.is_empty() {
+        return Err(embeddings_required());
+    }
+    let by_id: BTreeMap<&str, &[f32]> = aligned
+        .iter()
+        .map(|row| (row.source_id.as_str(), row.unit.as_slice()))
+        .collect();
+    let membership = load_room_members(conn)?;
+    let mut in_any_room: BTreeSet<&str> = BTreeSet::new();
+    for members in membership.values() {
+        for source_id in members {
+            in_any_room.insert(source_id.as_str());
+        }
+    }
+
+    let mut suggestions = Vec::new();
+    let mut drift = Vec::new();
+    for (room, members) in &membership {
+        let present: Vec<&str> = members
+            .iter()
+            .map(String::as_str)
+            .filter(|source_id| by_id.contains_key(source_id))
+            .collect();
+        if present.is_empty() {
+            continue;
+        }
+        let units: Vec<&[f32]> = present.iter().map(|source_id| by_id[source_id]).collect();
+        if let Some(centroid) = mean_unit(&units) {
+            for (source_id, vector) in &by_id {
+                if present.iter().any(|member| member == source_id) {
+                    continue;
+                }
+                let score = cosine_unit(&centroid, vector);
+                if score >= SUGGEST_MIN_COSINE {
+                    suggestions.push(RoomSuggestion {
+                        source_id: (*source_id).to_string(),
+                        room: room.clone(),
+                        cosine: score,
+                    });
+                }
+            }
+        }
+        if present.len() >= 2 {
+            for (index, source_id) in present.iter().enumerate() {
+                let mut others = Vec::with_capacity(present.len() - 1);
+                for (other_index, other) in present.iter().enumerate() {
+                    if other_index != index {
+                        others.push(by_id[other]);
+                    }
+                }
+                if let Some(centroid) = mean_unit(&others) {
+                    let score = cosine_unit(&centroid, by_id[source_id]);
+                    if score < DRIFT_MAX_COSINE {
+                        drift.push(RoomDrift {
+                            source_id: (*source_id).to_string(),
+                            room: room.clone(),
+                            cosine: score,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    suggestions.sort_by(|left, right| {
+        right
+            .cosine
+            .total_cmp(&left.cosine)
+            .then_with(|| left.source_id.cmp(&right.source_id))
+            .then_with(|| left.room.cmp(&right.room))
+    });
+    drift.sort_by(|left, right| {
+        left.cosine
+            .total_cmp(&right.cosine)
+            .then_with(|| left.source_id.cmp(&right.source_id))
+            .then_with(|| left.room.cmp(&right.room))
+    });
+
+    let mut unassigned: Vec<&str> = by_id
+        .keys()
+        .copied()
+        .filter(|source_id| !in_any_room.contains(source_id))
+        .collect();
+    unassigned.sort_unstable();
+    let emerging_clusters = emerging_clusters(&unassigned, &by_id);
+
+    Ok(RoomSuggestReport {
+        model: model.to_string(),
+        suggestions,
+        drift,
+        emerging_clusters,
+    })
+}
+
+pub fn suggest_json(report: &RoomSuggestReport) -> String {
+    let suggestions: Vec<Value> = report
+        .suggestions
+        .iter()
+        .map(|row| {
+            json!({
+                "cosine": row.cosine,
+                "room": row.room,
+                "source_id": row.source_id,
+            })
+        })
+        .collect();
+    let drift: Vec<Value> = report
+        .drift
+        .iter()
+        .map(|row| {
+            json!({
+                "cosine": row.cosine,
+                "room": row.room,
+                "source_id": row.source_id,
+            })
+        })
+        .collect();
+    let clusters: Vec<Value> = report
+        .emerging_clusters
+        .iter()
+        .map(|row| {
+            json!({
+                "members": row.members,
+                "min_cosine": row.min_cosine,
+            })
+        })
+        .collect();
+    serde_json::to_string(&json!({
+        "drift": drift,
+        "emerging_clusters": clusters,
+        "model": report.model,
+        "schema_version": 1,
+        "suggestions": suggestions,
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn render_suggest(report: &RoomSuggestReport) -> String {
+    let mut out = format!("Room suggestions (model {})\n", report.model);
+    if report.suggestions.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for row in &report.suggestions {
+            out.push_str(&format!(
+                "  {} -> {} cosine={:.3}\n",
+                row.source_id, row.room, row.cosine
+            ));
+        }
+    }
+    out.push_str("Drift\n");
+    if report.drift.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for row in &report.drift {
+            out.push_str(&format!(
+                "  {} {} cosine={:.3}\n",
+                row.source_id, row.room, row.cosine
+            ));
+        }
+    }
+    out.push_str("Emerging clusters\n");
+    if report.emerging_clusters.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for (index, cluster) in report.emerging_clusters.iter().enumerate() {
+            out.push_str(&format!(
+                "  {}. {} min_cosine={:.3}\n",
+                index + 1,
+                cluster.members.join(", "),
+                cluster.min_cosine
+            ));
+        }
+    }
+    out
+}
+
+fn emerging_clusters(ids: &[&str], by_id: &BTreeMap<&str, &[f32]>) -> Vec<EmergingCluster> {
+    let mut neighbors: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut link: BTreeMap<(&str, &str), f32> = BTreeMap::new();
+    for (left_index, left) in ids.iter().enumerate() {
+        for right in ids.iter().skip(left_index + 1) {
+            let score = cosine_unit(by_id[left], by_id[right]);
+            if score >= CLUSTER_MIN_COSINE {
+                neighbors.entry(left).or_default().push(right);
+                neighbors.entry(right).or_default().push(left);
+                let key = ordered_pair(left, right);
+                link.insert(key, score);
+            }
+        }
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut clusters = Vec::new();
+    for seed in ids {
+        if !seen.insert(seed) {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut stack = vec![*seed];
+        while let Some(current) = stack.pop() {
+            members.push(current);
+            if let Some(nexts) = neighbors.get(current) {
+                for next in nexts {
+                    if seen.insert(next) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_unstable();
+        let mut min_cosine = f32::MAX;
+        for (left_index, left) in members.iter().enumerate() {
+            for right in members.iter().skip(left_index + 1) {
+                if let Some(score) = link.get(&ordered_pair(left, right)) {
+                    if *score < min_cosine {
+                        min_cosine = *score;
+                    }
+                }
+            }
+        }
+        if min_cosine == f32::MAX {
+            continue;
+        }
+        clusters.push(EmergingCluster {
+            members: members.into_iter().map(str::to_string).collect(),
+            min_cosine,
+        });
+    }
+    clusters.sort_by(|left, right| left.members.cmp(&right.members));
+    clusters
+}
+
+fn ordered_pair<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
+    if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
+fn consistent_dims(existing: &BTreeMap<String, ExistingEmbedding>) -> Option<usize> {
+    let mut dims = existing
+        .values()
+        .map(|row| row.dims)
+        .filter(|dims| *dims > 0);
+    let first = dims.next()?;
+    if dims.all(|value| value == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn load_embed_inputs(conn: &Connection) -> Result<Vec<EmbedInput>> {
+    if !table_exists(conn, "capsules")? {
+        return Ok(Vec::new());
+    }
+    let has_sessions = table_exists(conn, "sessions")?;
+    let has_overrides = has_sessions && table_exists(conn, "session_overrides")?;
+    let session_join = if has_sessions {
+        "LEFT JOIN sessions AS s ON s.source_id = c.source_id"
+    } else {
+        ""
+    };
+    let override_join = if has_overrides {
+        "LEFT JOIN session_overrides AS o ON o.source_id = c.source_id AND o.project_key = c.project_key"
+    } else {
+        ""
+    };
+    let custom_expr = if has_overrides {
+        "o.custom_title"
+    } else {
+        "NULL"
+    };
+    let title_expr = if has_sessions { "s.title" } else { "NULL" };
+    let sql = format!(
+        "SELECT c.source_id, {custom_expr}, {title_expr}, COALESCE(c.search_text, ''), COALESCE(c.capsule_fingerprint, '')
+         FROM capsules AS c
+         {session_join}
+         {override_join}
+         ORDER BY c.source_id"
+    );
+    let mut statement = conn.prepare(&sql).map_err(storage)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    let mut inputs = Vec::with_capacity(rows.len());
+    for (source_id, custom, title, search_text, fingerprint) in rows {
+        let display = resolve_display_title(custom.as_deref(), title.as_deref().unwrap_or(""));
+        inputs.push(EmbedInput {
+            source_id,
+            text: document_embed_text(&display, &search_text),
+            fingerprint,
+        });
+    }
+    Ok(inputs)
+}
+
+fn load_existing_embeddings(
+    conn: &Connection,
+    model: &str,
+) -> Result<BTreeMap<String, ExistingEmbedding>> {
+    if !table_exists(conn, "capsule_embeddings")? {
+        return Ok(BTreeMap::new());
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT source_id, dims, capsule_fingerprint, vec
+             FROM capsule_embeddings
+             WHERE model = ?1",
+        )
+        .map_err(storage)?;
+    let rows = statement
+        .query_map([model], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    let mut map = BTreeMap::new();
+    for (source_id, dims, fingerprint, blob) in rows {
+        let dims = usize::try_from(dims).unwrap_or(0);
+        map.insert(
+            source_id,
+            ExistingEmbedding {
+                dims,
+                fingerprint,
+                blob,
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn load_aligned_embeddings(conn: &Connection, model: &str) -> Result<Vec<AlignedEmbedding>> {
+    if !table_exists(conn, "capsule_embeddings")? || !table_exists(conn, "capsules")? {
+        return Ok(Vec::new());
+    }
+    let expected_dims = known_model_dims(model);
+    let mut statement = conn
+        .prepare(
+            "SELECT e.source_id, e.dims, e.capsule_fingerprint, e.vec, c.capsule_fingerprint
+             FROM capsule_embeddings AS e
+             JOIN capsules AS c ON c.source_id = e.source_id
+             WHERE e.model = ?1
+             ORDER BY e.source_id",
+        )
+        .map_err(storage)?;
+    let rows = statement
+        .query_map([model], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    let mut aligned = Vec::new();
+    for (source_id, dims, stored_fp, blob, current_fp) in rows {
+        if stored_fp != current_fp {
+            continue;
+        }
+        let Ok(dims) = usize::try_from(dims) else {
+            continue;
+        };
+        if dims == 0 {
+            continue;
+        }
+        if let Some(expected) = expected_dims {
+            if dims != expected {
+                continue;
+            }
+        }
+        let Ok(values) = decode_f32_le(&blob, dims) else {
+            continue;
+        };
+        aligned.push(AlignedEmbedding {
+            source_id,
+            unit: l2_normalize(&values),
+        });
+    }
+    Ok(aligned)
+}
+
+fn load_room_members(conn: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
+    if !table_exists(conn, "room_members")? {
+        return Ok(BTreeMap::new());
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT room_name, source_id
+             FROM room_members
+             ORDER BY room_name, source_id",
+        )
+        .map_err(storage)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    let mut rooms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (room, source_id) in rows {
+        rooms.entry(room).or_default().push(source_id);
+    }
+    Ok(rooms)
+}
+
+fn hydrate_recalls(conn: &Connection, ids: &[String]) -> Result<Vec<IndexRecall>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_overrides = table_exists(conn, "session_overrides")?;
+    let title_sql = if has_overrides {
+        "COALESCE(NULLIF(o.custom_title, ''), NULLIF(s.title, ''), '')"
+    } else {
+        "COALESCE(NULLIF(s.title, ''), '')"
+    };
+    let override_join = if has_overrides {
+        "LEFT JOIN session_overrides AS o ON o.source_id = s.source_id AND o.project_key = s.project_key"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COALESCE(s.session_handle, ''),
+                s.adapter,
+                {title_sql},
+                COALESCE(c.search_text, ''),
+                s.source_id
+         FROM sessions AS s
+         JOIN capsules AS c ON c.source_id = s.source_id
+         {override_join}
+         WHERE s.source_id = ?1"
+    );
+    let mut statement = conn.prepare(&sql).map_err(storage)?;
+    let has_tags = table_exists(conn, "session_tags")?;
+    let mut found = Vec::with_capacity(ids.len());
+    for source_id in ids {
+        let row = statement
+            .query_row([source_id], |record| {
+                Ok(IndexRecall {
+                    handle: record.get(0)?,
+                    harness: record.get(1)?,
+                    title: record.get(2)?,
+                    summary: record.get(3)?,
+                    directory: String::new(),
+                    source_id: record.get(4)?,
+                })
+            })
+            .optional()
+            .map_err(storage)?;
+        if let Some(mut hit) = row {
+            if has_tags {
+                let tag: Option<String> = conn
+                    .query_row(
+                        "SELECT tag FROM session_tags WHERE source_id = ?1 ORDER BY tag LIMIT 1",
+                        [source_id],
+                        |record| record.get(0),
+                    )
+                    .optional()
+                    .map_err(storage)?;
+                if let Some(tag) = tag {
+                    hit.directory = tag;
+                }
+            }
+            found.push(hit);
+        }
+    }
+    Ok(found)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    Ok(found.is_some())
+}
+
+fn dot(left: &[f32], right: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    let width = left.len().min(right.len());
+    for index in 0..width {
+        acc += left[index] * right[index];
+    }
+    acc
+}
+
+fn l2_normalize(values: &[f32]) -> Vec<f32> {
+    let mut norm_sq = 0.0f32;
+    for value in values {
+        norm_sq += value * value;
+    }
+    if norm_sq == 0.0 {
+        return values.to_vec();
+    }
+    let scale = 1.0 / norm_sq.sqrt();
+    values.iter().map(|value| value * scale).collect()
+}
+
+fn mean_unit(vectors: &[&[f32]]) -> Option<Vec<f32>> {
+    let dims = vectors.first()?.len();
+    if dims == 0 || vectors.iter().any(|vector| vector.len() != dims) {
+        return None;
+    }
+    let mut acc = vec![0.0f32; dims];
+    for vector in vectors {
+        for (slot, value) in acc.iter_mut().zip(vector.iter()) {
+            *slot += *value;
+        }
+    }
+    let scale = 1.0 / vectors.len() as f32;
+    for value in &mut acc {
+        *value *= scale;
+    }
+    Some(l2_normalize(&acc))
+}
+
+fn cosine_unit(left: &[f32], right: &[f32]) -> f32 {
+    if left.len() != right.len() {
+        return 0.0;
+    }
+    dot(left, right)
+}
+
+fn embeddings_required() -> TangError {
+    TangError::new(
+        "embeddings-required",
+        "No current embeddings for this model. Run tang index --embed. Hybrid recall does not fall back to FTS.",
+    )
+}
+
+fn endpoint_refused(raw: &str) -> TangError {
+    TangError::new(
+        "embed-endpoint-refused",
+        format!(
+            "Refusing embed endpoint '{raw}'. Only loopback http://127.0.0.1, http://localhost, and http://[::1] (optional port) are allowed."
+        ),
+    )
+}
+
+fn embed_unavailable(message: impl Into<String>) -> TangError {
+    TangError::new("embed-unavailable", message.into())
+}
+
+fn json_embedding(value: &Value) -> Result<Vec<f32>> {
+    let Some(items) = value.as_array() else {
+        return Err(TangError::new(
+            "invalid-embedding",
+            "Embedding value was not an array.",
+        ));
+    };
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(number) = item.as_f64() else {
+            return Err(TangError::new(
+                "invalid-embedding",
+                "Embedding value was not a number.",
+            ));
+        };
+        values.push(number as f32);
+    }
+    Ok(values)
+}
+
+fn http_post(
+    endpoint: &EmbedEndpoint,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&endpoint.addr, timeout).map_err(|error| {
+        embed_unavailable(format!(
+            "Could not connect to Ollama at {}: {error}",
+            endpoint.origin
+        ))
+    })?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| embed_unavailable(format!("Could not set read timeout: {error}")))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| embed_unavailable(format!("Could not set write timeout: {error}")))?;
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tang\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        endpoint.host_header,
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).map_err(|error| {
+        embed_unavailable(format!(
+            "Could not write to Ollama at {}: {error}",
+            endpoint.origin
+        ))
+    })?;
+    stream.write_all(body).map_err(|error| {
+        embed_unavailable(format!(
+            "Could not write to Ollama at {}: {error}",
+            endpoint.origin
+        ))
+    })?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = stream.read(&mut buf).map_err(|error| {
+            embed_unavailable(format!(
+                "Could not read from Ollama at {}: {error}",
+                endpoint.origin
+            ))
+        })?;
+        if read == 0 {
+            break;
+        }
+        if raw.len().saturating_add(read) > MAX_HTTP_RESPONSE {
+            return Err(embed_unavailable(format!(
+                "Ollama response from {} exceeded {MAX_HTTP_RESPONSE} bytes.",
+                endpoint.origin
+            )));
+        }
+        raw.extend_from_slice(&buf[..read]);
+    }
+    let (status, payload) = split_http_response(&raw)?;
+    if status != 200 {
+        let snippet = String::from_utf8_lossy(&payload);
+        let snippet = snippet.chars().take(240).collect::<String>();
+        return Err(embed_unavailable(format!(
+            "Ollama at {} returned HTTP {status}: {snippet}",
+            endpoint.origin
+        )));
+    }
+    Ok(payload)
+}
+
+fn split_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let split_at = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| embed_unavailable("Ollama returned a truncated HTTP response."))?;
+    let head = std::str::from_utf8(&raw[..split_at])
+        .map_err(|_| embed_unavailable("Ollama returned a non-UTF8 HTTP header."))?;
+    let rest = &raw[split_at + 4..];
+    let status_line = head.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| embed_unavailable("Ollama returned no HTTP status."))?;
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse::<usize>().ok();
+        }
+    }
+    let body = if chunked {
+        decode_chunked(rest)?
+    } else if let Some(length) = content_length {
+        if rest.len() < length {
+            return Err(embed_unavailable(
+                "Ollama response ended before Content-Length.",
+            ));
+        }
+        rest[..length].to_vec()
+    } else {
+        rest.to_vec()
+    };
+    Ok((status, body))
+}
+
+fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| embed_unavailable("Truncated chunked Ollama response."))?;
+        let line = std::str::from_utf8(&body[..line_end])
+            .map_err(|_| embed_unavailable("Invalid chunk size in Ollama response."))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| embed_unavailable("Invalid chunk size in Ollama response."))?;
+        body = &body[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if body.len() < size + 2 {
+            return Err(embed_unavailable("Truncated chunked Ollama response."));
+        }
+        out.extend_from_slice(&body[..size]);
+        if &body[size..size + 2] != b"\r\n" {
+            return Err(embed_unavailable("Malformed chunked Ollama response."));
+        }
+        body = &body[size + 2..];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_endpoint_policy() {
+        let allowed = [
+            "http://127.0.0.1:11434",
+            "http://127.0.0.1",
+            "http://127.0.0.1:11434/",
+            "http://localhost",
+            "http://localhost:11434",
+            "http://LocalHost:11434",
+            "http://[::1]",
+            "http://[::1]:11434",
+            "http://[::1]:11434/",
+        ];
+        for raw in allowed {
+            let parsed = parse_loopback_endpoint(raw).unwrap_or_else(|error| {
+                panic!(
+                    "{raw} should be accepted, got {} {}",
+                    error.code, error.message
+                )
+            });
+            assert!(
+                parsed.addr.ip().is_loopback(),
+                "{raw} connected to {}",
+                parsed.addr
+            );
+        }
+        assert_eq!(
+            parse_loopback_endpoint("http://127.0.0.1:11434")
+                .unwrap()
+                .addr
+                .port(),
+            11434
+        );
+        assert_eq!(
+            parse_loopback_endpoint("http://localhost:11434")
+                .unwrap()
+                .addr
+                .ip(),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        let refused = [
+            "https://127.0.0.1:11434",
+            "http://127.0.0.2:11434",
+            "http://0.0.0.0:11434",
+            "http://169.254.169.254",
+            "http://192.168.1.1",
+            "http://example.com",
+            "http://localhost.localdomain",
+            "http://127.0.0.1.nip.io",
+            "http://user:pass@127.0.0.1:11434",
+            "http://127.0.0.1:11434/api",
+            "http://127.0.0.1:11434?x=1",
+            "http://[fe80::1]:11434",
+            "http://[::1%25lo0]:11434",
+            "ftp://127.0.0.1",
+            "",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:",
+        ];
+        for raw in refused {
+            let error = parse_loopback_endpoint(raw).expect_err(raw);
+            assert_eq!(error.code, "embed-endpoint-refused", "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_non_finite_vectors() {
+        assert_eq!(encode_f32_le(&[]).unwrap_err().code, "invalid-embedding");
+        assert_eq!(
+            encode_f32_le(&[f32::NAN]).unwrap_err().code,
+            "invalid-embedding"
+        );
+        assert_eq!(
+            encode_f32_le(&[1.0, f32::INFINITY]).unwrap_err().code,
+            "invalid-embedding"
+        );
+        let bytes = encode_f32_le(&[0.5, -1.25]).unwrap();
+        assert_eq!(bytes.len(), 8);
+        let decoded = decode_f32_le(&bytes, 2).unwrap();
+        assert_eq!(decoded[0].to_bits(), 0.5f32.to_bits());
+        assert_eq!(decoded[1].to_bits(), (-1.25f32).to_bits());
+        assert_eq!(
+            decode_f32_le(&bytes, 3).unwrap_err().code,
+            "invalid-embedding"
+        );
+        let mut nan_bits = bytes.clone();
+        nan_bits[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(
+            decode_f32_le(&nan_bits, 2).unwrap_err().code,
+            "invalid-embedding"
+        );
+    }
+}

@@ -11,6 +11,7 @@ pub mod continuity;
 pub mod demo;
 pub mod discovery;
 pub mod doctor;
+pub mod embed;
 pub mod envelope;
 pub mod error;
 pub mod graph;
