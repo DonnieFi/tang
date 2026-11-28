@@ -403,9 +403,9 @@ Amendment dated 2026-11-28. This section does not pretend the v1 storage paragra
 
 The live derived index for `tang index`, `tang search`, `tang recall`, `tang join`, Rooms, `tang wiki sync`, and embeddings is `~/.tang/index.db`. Override it with `--database` or `TANG_INDEX`. Where the code sets POSIX permissions, that file is mode `0600` and its parent directory is user-only.
 
-`ProjectIdentity.database_path` still names `PROJECT/.tang/tang.db`. `index_path()` and `open_work()` do not open that path. They open the global index. The project-local path is no longer what the CLI opens.
+`ProjectIdentity.database_path` still names `PROJECT/.tang/tang.db`. `index_path()` and `open_work()` do not open that path. They open the global index.
 
-`tang catalog sync` is still the only command that creates `~/.tang/catalog.db`. Recall with `--label` or `--category` reads that catalog. Other recall reads the global index. Sync records the index path it read. `tang join` writes the continuation into that recorded path. It does not open `ProjectIdentity.database_path`.
+`tang catalog sync` is still the only command that creates `~/.tang/catalog.db`. Recall with `--label` or `--category` reads that catalog. Other recall reads the global index. Sync records the index path it read. `tang join` writes the continuation into that recorded path, not into `ProjectIdentity.database_path`. A sync of the default index records `~/.tang/index.db`.
 
 Schema `user_version` is 10 (`INDEX_SCHEMA_VERSION`), not 8. FTS5 uses `porter unicode61`. Bare hyphenated queries are quoted so they are not FTS syntax errors.
 

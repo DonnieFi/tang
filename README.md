@@ -99,7 +99,7 @@ A harness is scanned only when its home flag is set, except Codex, which is the 
 
 The map is still only the continuations you confirm. Tang 2.1, in prose, adds local memory beside that graph: fast recall, optional Rooms, and an optional compiled wiki. The crate stays `tang 2.0.0`. None of this is required for ordinary search or for a confirmed join, and default recall needs no daemon and no network.
 
-The live store is `~/.tang/index.db`. Override it with `--database PATH` or `TANG_INDEX`. `ProjectIdentity` still names `PROJECT/.tang/tang.db`. The CLI does not open that file. `index_path()` and `open_work()` open the global index.
+The live store is `~/.tang/index.db`. Override it with `--database PATH` or `TANG_INDEX`. `ProjectIdentity` still names `PROJECT/.tang/tang.db`, but `index_path()` and `open_work()` open the global index. `tang join` writes into the path `tang catalog sync` recorded. A sync of the default index records `~/.tang/index.db`.
 
 `tang index --all` fills the index from each detected harness store. `tang index --embed` is optional. It stores `nomic-embed-text` vectors from loopback Ollama only (default `http://127.0.0.1:11434`) in `capsule_embeddings`. Passed alone, `--embed` does not scan native logs.
 
@@ -109,7 +109,7 @@ The live store is `~/.tang/index.db`. Override it with `--database PATH` or `TAN
 
 `tang export bundle` writes a redacted Markdown bundle for a Room or for `--sources`. The wiki is optional. `tang wiki init` chooses a Markdown folder and stores it in `~/.tang/config.toml` under `[wiki]` (`dir`, `mode` `karpathy` or `obsidian`). Those pages are not inside SQLite. `tang wiki sync` is read-only on the Markdown. `tang wiki queue` and `tang wiki lint` do not modify it either. `tang wiki draft` is deterministic Rust, not a model. A page with `status: draft` does not count as compiled coverage.
 
-`--label` and `--category` on `tang recall` still read `~/.tang/catalog.db`. That file is created only by `tang catalog sync`. `tang join` writes into the database path that sync recorded, which is the global index unless you overrode it.
+`--label` and `--category` on `tang recall` still read `~/.tang/catalog.db`. That file is created only by `tang catalog sync`.
 
 ## Session cards
 

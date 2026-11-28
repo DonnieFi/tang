@@ -10,7 +10,7 @@ Corrected 2026-11-28. This section describes the binary you run. It is not the h
 
 Tang 2.0 is the Rust binary in `rust/` (crate `tang 2.0.0`). Tests are `cargo test --manifest-path rust/Cargo.toml`. There is no server, no web UI, and no database process. Tang 2.1 is the name of this increment in prose. It is not a new semver.
 
-The live derived index is `~/.tang/index.db` (mode `0600` where the code sets POSIX permissions, WAL, busy timeout). Override it with `--database` or `TANG_INDEX`. `ProjectIdentity.database_path` still names `PROJECT/.tang/tang.db`, but `index_path()` and `open_work()` open the global index. The project-local file is not what the CLI opens.
+The live derived index is `~/.tang/index.db` (mode `0600` where the code sets POSIX permissions, WAL, busy timeout). Override it with `--database` or `TANG_INDEX`. `ProjectIdentity.database_path` still names `PROJECT/.tang/tang.db`, but `index_path()` and `open_work()` open the global index. `tang join` opens the path `tang catalog sync` recorded.
 
 Search is SQLite FTS5 (`porter unicode61`) over a redacted Discovery Capsule of at most 8 KiB. Schema `user_version` is 10. Readers for Codex, Grok, OpenCode, Cursor, Claude Code, Antigravity, and OpenClaw read native logs and write only that derived index. `tang demo` is in memory and does not touch a user's real Tang database or native logs.
 
@@ -80,7 +80,7 @@ Catalog text is redacted again at write time. Recall JSON includes handles, cate
 
 Short correction, 2026-11-28. The plan above stays. The live CLI moved local memory forward without a new crate version.
 
-- One index, `~/.tang/index.db`, for `tang index`, search, recall, join, Rooms, wiki sync, and embeddings. `--database` and `TANG_INDEX` override it. `PROJECT/.tang/tang.db` remains the name on `ProjectIdentity.database_path` and is not the file the CLI opens. Schema `user_version` is 10.
+- One index, `~/.tang/index.db`, for `tang index`, search, recall, Rooms, wiki sync, and embeddings. `--database` and `TANG_INDEX` override it. `PROJECT/.tang/tang.db` remains the name on `ProjectIdentity.database_path`. `tang join` opens the path catalog sync recorded, which is this index unless you overrode it. Schema `user_version` is 10.
 - Rooms group topics across projects (`rooms`, `room_members`, keyed by `source_id`). They do not create `continuation_edges`. Joins stay inside one project. `tang room --suggest` is read-only.
 - The wiki is optional. `tang wiki init` records a Markdown folder in `~/.tang/config.toml` under `[wiki]`. Pages are not inside SQLite. `tang wiki sync` is read-only on Markdown. `status: draft` is not compiled coverage. `tang wiki draft` is deterministic Rust, not an LLM.
 - Embeddings are opt-in. `tang index --embed` talks only to loopback Ollama (`nomic-embed-text`, default `http://127.0.0.1:11434`) and stores vectors in `capsule_embeddings`. Default `tang recall` and `tang search` stay FTS5, with no daemon and no network. `tang recall --hybrid` errors if those vectors are missing. It does not fall back.
