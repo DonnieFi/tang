@@ -3,6 +3,10 @@
 use crate::config::{load_config, TangConfig};
 pub use crate::envelope::{is_host_envelope, strip_leading_host_envelopes};
 use crate::error::{storage, Result, TangError};
+use crate::metadata::{
+    extract_attachments, extract_auto_prompt_rooms, extract_first_prompt_for_adapter,
+    extract_sanitized_urls, SessionMetadata,
+};
 use crate::project::{normalize_hint, resolve_canonical_wing};
 use crate::redact::{redact, ContentKind};
 use crate::timeutil::rfc3339_now;
@@ -15,7 +19,8 @@ use std::path::Path;
 use std::time::Duration;
 
 const GLOBAL_INDEX_SCOPE: &str = "global";
-const INDEX_SCHEMA_VERSION: i64 = 10;
+const INDEX_SCHEMA_VERSION: i64 = 11;
+const CHECKPOINT_SCHEMA_VERSION: i64 = 6;
 const CAPSULES_FTS_V2_COLUMNS: [&str; 6] = [
     "source_id",
     "project_key",
@@ -68,6 +73,7 @@ pub struct SavedSession {
     pub content_json: String,
     pub capsule_fingerprint: String,
     pub byte_count: i64,
+    pub metadata: SessionMetadata,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +127,7 @@ pub struct SessionDraft<'a> {
     pub health: &'a str,
     pub title: Option<String>,
     pub turns: Vec<(String, String)>,
+    pub metadata: SessionMetadata,
 }
 
 pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSession, String> {
@@ -136,8 +143,9 @@ pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSessi
         health,
         title,
         turns,
+        mut metadata,
     } = draft;
-    let redacted = turns
+    let stripped = turns
         .into_iter()
         .map(|(role, text)| {
             let cleaned = if role == "user" {
@@ -145,8 +153,21 @@ pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSessi
             } else {
                 text
             };
-            (role, redact(&cleaned, ContentKind::VisibleText))
+            (role, cleaned)
         })
+        .collect::<Vec<_>>();
+    if metadata.first_prompt.is_none() {
+        metadata.first_prompt = extract_first_prompt_for_adapter(adapter, &stripped);
+    }
+    metadata.urls.extend(extract_sanitized_urls(&stripped));
+    metadata.attachments.extend(extract_attachments(&stripped));
+    metadata
+        .auto_rooms
+        .extend(extract_auto_prompt_rooms(&stripped));
+    metadata.normalize();
+    let redacted = stripped
+        .into_iter()
+        .map(|(role, cleaned)| (role, redact(&cleaned, ContentKind::VisibleText)))
         .filter(|(_, text)| !text.trim().is_empty())
         .collect::<Vec<_>>();
     // Match the Python capsule: keep the first user task plus the most recent
@@ -206,6 +227,7 @@ pub fn finish_session(draft: SessionDraft<'_>) -> std::result::Result<SavedSessi
         capsule_fingerprint,
         byte_count: encoded.len() as i64,
         content_json: encoded,
+        metadata,
     })
 }
 
@@ -279,6 +301,12 @@ pub fn write_sessions(
             &wing.canonical_wing,
             &indexed_at,
         )?;
+        upsert_session_metadata(
+            &tx,
+            &session.source_id,
+            &session.metadata,
+            &session.updated_at,
+        )?;
         upsert_project_alias(
             &tx,
             &session.project_hint,
@@ -288,6 +316,12 @@ pub fn write_sessions(
             &indexed_at,
         )?;
         replace_directory_tag(&tx, &session.source_id, &place.directory_tag)?;
+        enroll_auto_rooms(
+            &tx,
+            &session.source_id,
+            &session.metadata.auto_rooms,
+            &indexed_at,
+        )?;
         sync_session_fts(&tx, &session.source_id)?;
         checkpoint.remember(&session.source_id, &session.fingerprint, true);
         indexed += 1;
@@ -353,7 +387,7 @@ fn load_checkpoint_from(
     let Ok(value) = serde_json::from_str::<Value>(&raw) else {
         return Ok(Checkpoint::default());
     };
-    if value.get("schema_version").and_then(Value::as_i64) != Some(5) {
+    if value.get("schema_version").and_then(Value::as_i64) != Some(CHECKPOINT_SCHEMA_VERSION) {
         return Ok(Checkpoint::default());
     }
     let Some(fingerprints) = value.get("fingerprints").and_then(Value::as_object) else {
@@ -396,7 +430,7 @@ fn save_checkpoint(
         .collect::<Vec<_>>();
     validated.sort();
     let cursor = serde_json::to_string(&json!({
-        "schema_version": 5,
+        "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "fingerprints": checkpoint.fingerprints,
         "validated": validated,
     }))
@@ -515,6 +549,7 @@ pub fn open_project_database(path: &Path) -> Result<Connection> {
     ensure_session_tags(&connection)?;
     ensure_session_labels(&connection)?;
     ensure_tang21_tables(&connection)?;
+    ensure_session_metadata_table(&connection)?;
     ensure_hygiene_schema(&connection)?;
     ensure_capsules_fts(&connection)?;
     bump_user_version(&connection, INDEX_SCHEMA_VERSION)?;
@@ -702,6 +737,7 @@ fn delete_missing(
                 "room_members",
                 "wiki_refs",
                 "capsule_embeddings",
+                "session_metadata",
             ] {
                 if table_exists(connection, aux)? {
                     let sql = format!("DELETE FROM {aux} WHERE source_id = ?1");
@@ -1400,6 +1436,123 @@ fn ensure_tang21_tables(connection: &Connection) -> Result<()> {
             );",
         )
         .map_err(storage)
+}
+
+fn ensure_session_metadata_table(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_metadata (
+                source_id TEXT PRIMARY KEY,
+                models_json TEXT NOT NULL DEFAULT '[]',
+                providers_json TEXT NOT NULL DEFAULT '[]',
+                reasoning_effort TEXT NOT NULL DEFAULT '',
+                harness_version TEXT NOT NULL DEFAULT '',
+                git_branch TEXT NOT NULL DEFAULT '',
+                git_commit TEXT NOT NULL DEFAULT '',
+                first_prompt TEXT NOT NULL DEFAULT '',
+                urls_json TEXT NOT NULL DEFAULT '[]',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                tokens_json TEXT NOT NULL DEFAULT '{}',
+                cost_usd REAL,
+                updated_at TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .map_err(storage)
+}
+
+fn upsert_session_metadata(
+    connection: &Connection,
+    source_id: &str,
+    metadata: &SessionMetadata,
+    updated_at: &str,
+) -> Result<()> {
+    let models_json = serde_json::to_string(&metadata.models).unwrap_or_else(|_| "[]".to_string());
+    let providers_json =
+        serde_json::to_string(&metadata.providers).unwrap_or_else(|_| "[]".to_string());
+    let urls_json = serde_json::to_string(&metadata.urls).unwrap_or_else(|_| "[]".to_string());
+    let attachments_json =
+        serde_json::to_string(&metadata.attachments).unwrap_or_else(|_| "[]".to_string());
+    let tokens_json = metadata
+        .tokens
+        .as_ref()
+        .map(|usage| serde_json::to_string(&usage.to_json()).unwrap_or_else(|_| "{}".to_string()))
+        .unwrap_or_else(|| "{}".to_string());
+    connection
+        .execute(
+            "INSERT INTO session_metadata(
+                source_id, models_json, providers_json, reasoning_effort, harness_version,
+                git_branch, git_commit, first_prompt, urls_json, attachments_json,
+                tokens_json, cost_usd, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(source_id) DO UPDATE SET
+                models_json = excluded.models_json,
+                providers_json = excluded.providers_json,
+                reasoning_effort = excluded.reasoning_effort,
+                harness_version = excluded.harness_version,
+                git_branch = excluded.git_branch,
+                git_commit = excluded.git_commit,
+                first_prompt = excluded.first_prompt,
+                urls_json = excluded.urls_json,
+                attachments_json = excluded.attachments_json,
+                tokens_json = excluded.tokens_json,
+                cost_usd = excluded.cost_usd,
+                updated_at = excluded.updated_at",
+            rusqlite::params![
+                source_id,
+                models_json,
+                providers_json,
+                metadata.reasoning_effort.as_deref().unwrap_or(""),
+                metadata.harness_version.as_deref().unwrap_or(""),
+                metadata.git_branch.as_deref().unwrap_or(""),
+                metadata.git_commit.as_deref().unwrap_or(""),
+                metadata.first_prompt.as_deref().unwrap_or(""),
+                urls_json,
+                attachments_json,
+                tokens_json,
+                metadata.cost_usd,
+                updated_at,
+            ],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
+fn auto_room_description(room_name: &str) -> &'static str {
+    match room_name {
+        "prompts" => "Sessions tagged #prompt",
+        "benchmark-prompts" => "Sessions tagged #benchmark-prompt",
+        _ => "Auto-enrolled sessions",
+    }
+}
+
+fn enroll_auto_rooms(
+    connection: &Connection,
+    source_id: &str,
+    auto_rooms: &[String],
+    added_at: &str,
+) -> Result<()> {
+    for room_name in auto_rooms {
+        let trimmed = room_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let description = auto_room_description(trimmed);
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO rooms(name, description, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?3)",
+                rusqlite::params![trimmed, description, added_at],
+            )
+            .map_err(storage)?;
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO room_members(room_name, source_id, added_at)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![trimmed, source_id, added_at],
+            )
+            .map_err(storage)?;
+    }
+    Ok(())
 }
 
 fn replace_directory_tag(connection: &Connection, source_id: &str, tag: &str) -> Result<()> {

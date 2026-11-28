@@ -5,6 +5,7 @@ use crate::index_store::{
     finish_session, load_checkpoint, write_sessions, Checkpoint, IndexScope, SavedSession,
     SessionDraft,
 };
+use crate::metadata::SessionMetadata;
 use crate::project::ProjectIdentity;
 use regex::Regex;
 use serde_json::Value;
@@ -129,6 +130,7 @@ fn read_log(
     let bytes = fs::read(path).map_err(|_| format!("cannot read {}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let mut metadata: Option<Value> = None;
+    let mut session_meta = SessionMetadata::default();
     let mut latest: Option<String> = None;
     let mut last_lifecycle: Option<&str> = None;
     let mut turns: Vec<(String, String)> = Vec::new();
@@ -155,6 +157,20 @@ fn read_log(
         }
         if row.get("type").and_then(Value::as_str) == Some("session_meta") && metadata.is_none() {
             metadata = row.get("payload").cloned();
+        }
+        if row.get("type").and_then(Value::as_str) == Some("turn_context") {
+            if let Some(payload) = row.get("payload") {
+                if let Some(model) = payload.get("model").and_then(Value::as_str) {
+                    session_meta.add_model(model);
+                }
+                if let Some(effort) = payload
+                    .get("effort")
+                    .or_else(|| payload.get("reasoning_effort"))
+                    .and_then(Value::as_str)
+                {
+                    session_meta.set_reasoning_effort(effort);
+                }
+            }
         }
         if row.get("type").and_then(Value::as_str) == Some("event_msg") {
             let event = row
@@ -192,6 +208,20 @@ fn read_log(
             path.display()
         ));
     };
+    if let Some(provider) = metadata.get("model_provider").and_then(Value::as_str) {
+        session_meta.add_provider(provider);
+    }
+    if let Some(version) = metadata.get("cli_version").and_then(Value::as_str) {
+        session_meta.set_harness_version(version);
+    }
+    if let Some(git) = metadata.get("git") {
+        if let Some(branch) = git.get("branch").and_then(Value::as_str) {
+            session_meta.set_git_branch(branch);
+        }
+        if let Some(commit) = git.get("commit_hash").and_then(Value::as_str) {
+            session_meta.set_git_commit(commit);
+        }
+    }
     let started = metadata
         .get("timestamp")
         .and_then(Value::as_str)
@@ -217,6 +247,7 @@ fn read_log(
         health,
         title: None,
         turns,
+        metadata: session_meta,
     })
     .map(Some)
 }

@@ -5,6 +5,7 @@ use crate::index_store::{
     file_updated_at, finish_session, load_checkpoint, write_sessions, Checkpoint, IndexScope,
     SessionDraft,
 };
+use crate::metadata::SessionMetadata;
 use crate::project::ProjectIdentity;
 use crate::timeutil::rfc3339_secs;
 use serde_json::Value;
@@ -178,6 +179,7 @@ fn read_transcript(
     let bytes = fs::read(path).map_err(|_| format!("cannot read {}", path.display()))?;
     let mut turns = Vec::new();
     let mut updated = started.to_string();
+    let mut session_meta = SessionMetadata::default();
     for line in String::from_utf8_lossy(&bytes).lines() {
         if line.trim().is_empty() {
             continue;
@@ -185,6 +187,14 @@ fn read_transcript(
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        if let Some(model) = row
+            .get("model")
+            .or_else(|| row.get("model_name"))
+            .or_else(|| row.get("modelId"))
+            .and_then(Value::as_str)
+        {
+            session_meta.add_model(model);
+        }
         if let Some(timestamp) = row.get("created_at").and_then(Value::as_str) {
             if timestamp > updated.as_str() {
                 updated = timestamp.to_string();
@@ -227,6 +237,7 @@ fn read_transcript(
         health: "unknown",
         title: Some(title.to_string()).filter(|value| !value.is_empty()),
         turns,
+        metadata: session_meta,
     })
 }
 

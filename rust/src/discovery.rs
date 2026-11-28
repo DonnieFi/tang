@@ -35,11 +35,13 @@ impl SortMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiscoveryQuery<'a> {
     pub text: Option<&'a str>,
     pub harness: Option<&'a str>,
     pub directory: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub url: Option<&'a str>,
     pub include_unavailable: bool,
     pub limit: i64,
     pub sort: Option<&'a str>,
@@ -66,9 +68,10 @@ pub fn browse(
     validate_limit(query.limit)?;
     let _ = SortMode::parse_opt(query.sort)?;
     let overrides = table_exists(db, "session_overrides")?;
+    let has_metadata = table_exists(db, "session_metadata")?;
     let title_sql = title_expr(overrides);
     let join_sql = override_join(overrides);
-    let filters = extra_filters(query);
+    let filters = extra_filters(query, has_metadata);
     let (scope, scope_params) = project_scope(project_key);
     let sql = format!(
         "SELECT s.source_id,
@@ -87,7 +90,7 @@ pub fn browse(
          LIMIT ?"
     );
     let mut params = scope_params;
-    push_filters(&mut params, query);
+    push_filters(&mut params, query, has_metadata);
     params.push(query.limit.to_string());
     let mut rows = query_rows(db, &sql, &params, SnippetSource::Content)?;
     attach_directories(db, &mut rows)?;
@@ -101,11 +104,15 @@ pub fn search_project(
 ) -> Result<Vec<DiscoveryRow>> {
     validate_limit(query.limit)?;
     let sort = SortMode::parse_opt(query.sort)?;
-    let text = query
-        .text
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| TangError::new("empty-query", "Search query must not be empty."))?;
+    let Some(text) = query.text.map(str::trim).filter(|value| !value.is_empty()) else {
+        if model_param(query.model).is_some() || url_param(query.url).is_some() {
+            return browse(db, project_key, query);
+        }
+        return Err(TangError::new(
+            "empty-query",
+            "Search query must not be empty.",
+        ));
+    };
     let schema = match capsules_fts_schema(db)? {
         CapsulesFtsSchema::Missing => {
             crate::index_store::ensure_project_search(db)?;
@@ -122,9 +129,10 @@ pub fn search_project(
         SortMode::Recent => format!("s.updated_at DESC, {score_expr} ASC, s.source_id ASC"),
     };
     let overrides = table_exists(db, "session_overrides")?;
+    let has_metadata = table_exists(db, "session_metadata")?;
     let title_sql = title_expr(overrides);
     let join_sql = override_join(overrides);
-    let filters = extra_filters(query);
+    let filters = extra_filters(query, has_metadata);
     let (scope, scope_params) = project_scope(project_key);
     let sql = format!(
         "SELECT s.source_id,
@@ -148,7 +156,7 @@ pub fn search_project(
     let fts_query = normalize_fts_query(text);
     let mut params = vec![fts_query];
     params.extend(scope_params);
-    push_filters(&mut params, query);
+    push_filters(&mut params, query, has_metadata);
     params.push(query.limit.to_string());
     let mut rows = query_rows(db, &sql, &params, SnippetSource::Column).map_err(map_search)?;
     attach_directories(db, &mut rows)?;
@@ -189,7 +197,7 @@ fn project_scope(project_key: Option<&str>) -> (String, Vec<String>) {
     }
 }
 
-fn extra_filters(query: &DiscoveryQuery<'_>) -> String {
+fn extra_filters(query: &DiscoveryQuery<'_>, has_metadata: bool) -> String {
     let mut sql = String::new();
     if !query.include_unavailable {
         sql.push_str(" AND s.native_available != 0");
@@ -205,16 +213,72 @@ fn extra_filters(query: &DiscoveryQuery<'_>) -> String {
             )",
         );
     }
+    append_metadata_filter_sql(&mut sql, query.model, query.url, has_metadata);
     sql
 }
 
-fn push_filters(params: &mut Vec<String>, query: &DiscoveryQuery<'_>) {
+fn push_filters(params: &mut Vec<String>, query: &DiscoveryQuery<'_>, has_metadata: bool) {
     if let Some(harness) = harness_param(query.harness) {
         params.push(harness);
     }
     if let Some(directory) = directory_param(query.directory) {
         params.push(directory);
     }
+    if has_metadata {
+        if let Some(model) = model_param(query.model) {
+            params.push(model);
+        }
+        if let Some(url) = url_param(query.url) {
+            params.push(url);
+        }
+    }
+}
+
+fn append_metadata_filter_sql(
+    sql: &mut String,
+    model: Option<&str>,
+    url: Option<&str>,
+    has_metadata: bool,
+) {
+    if model_param(model).is_some() {
+        if has_metadata {
+            sql.push_str(
+                " AND EXISTS (
+                    SELECT 1 FROM session_metadata AS m
+                    WHERE m.source_id = s.source_id
+                      AND instr(LOWER(m.models_json), LOWER(?)) > 0
+                )",
+            );
+        } else {
+            sql.push_str(" AND 0 = 1");
+        }
+    }
+    if url_param(url).is_some() {
+        if has_metadata {
+            sql.push_str(
+                " AND EXISTS (
+                    SELECT 1 FROM session_metadata AS m
+                    WHERE m.source_id = s.source_id
+                      AND instr(LOWER(m.urls_json), LOWER(?)) > 0
+                )",
+            );
+        } else {
+            sql.push_str(" AND 0 = 1");
+        }
+    }
+}
+
+fn model_param(model: Option<&str>) -> Option<String> {
+    model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn url_param(url: Option<&str>) -> Option<String> {
+    url.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn directory_param(directory: Option<&str>) -> Option<String> {
@@ -320,6 +384,13 @@ pub struct IndexRecall {
     pub source_id: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexRecallFilter<'a> {
+    pub harness: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub url: Option<&'a str>,
+}
+
 pub fn recall_index(db: &Connection, text: &str, limit: i64) -> Result<Vec<IndexRecall>> {
     recall_index_sorted(db, text, limit, SortMode::Relevance)
 }
@@ -330,68 +401,122 @@ pub fn recall_index_sorted(
     limit: i64,
     sort: SortMode,
 ) -> Result<Vec<IndexRecall>> {
+    recall_index_filtered(db, Some(text), &IndexRecallFilter::default(), limit, sort)
+}
+
+pub fn recall_index_filtered(
+    db: &Connection,
+    text: Option<&str>,
+    filter: &IndexRecallFilter<'_>,
+    limit: i64,
+    sort: SortMode,
+) -> Result<Vec<IndexRecall>> {
     validate_limit(limit)?;
-    let text = text.trim();
-    if text.is_empty() {
+    let text = text.map(str::trim).filter(|value| !value.is_empty());
+    let has_filter = harness_param(filter.harness).is_some()
+        || model_param(filter.model).is_some()
+        || url_param(filter.url).is_some();
+    if text.is_none() && !has_filter {
         return Err(TangError::new(
             "empty-query",
-            "Provide a query or a label, category, or harness filter.",
+            "Provide a query or a label, category, harness, model, or url filter.",
         ));
     }
     let overrides = table_exists(db, "session_overrides")?;
+    let has_metadata = table_exists(db, "session_metadata")?;
     let title_sql = title_expr(overrides);
     let join_sql = override_join(overrides);
-    let schema = capsules_fts_schema(db)?;
-    let (sql, query_param) = match schema {
-        CapsulesFtsSchema::MultiColumn | CapsulesFtsSchema::Legacy => {
-            let score_expr = match schema {
-                CapsulesFtsSchema::MultiColumn => CAPSULES_FTS_BM25_EXPR,
-                CapsulesFtsSchema::Legacy | CapsulesFtsSchema::Missing => "bm25(capsules_fts)",
-            };
-            let order_by = match sort {
-                SortMode::Relevance => {
-                    format!("{score_expr} ASC, s.updated_at DESC, s.source_id ASC")
-                }
-                SortMode::Recent => {
-                    format!("s.updated_at DESC, {score_expr} ASC, s.source_id ASC")
-                }
-            };
-            let sql = format!(
-                "SELECT COALESCE(s.session_handle, ''),
-                        s.adapter,
-                        {title_sql},
-                        c.search_text,
-                        s.source_id
-                 FROM capsules_fts
-                 JOIN sessions AS s ON s.source_id = capsules_fts.source_id
-                 JOIN capsules AS c ON c.source_id = s.source_id
-                 {join_sql}
-                 WHERE capsules_fts MATCH ?
-                 ORDER BY {order_by}
-                 LIMIT ?"
-            );
-            (sql, normalize_fts_query(text))
+
+    let mut filter_sql = String::new();
+    let mut filter_params: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(harness) = harness_param(filter.harness) {
+        filter_sql.push_str(" AND LOWER(s.adapter) = LOWER(?)");
+        filter_params.push(rusqlite::types::Value::Text(harness));
+    }
+    append_metadata_filter_sql(&mut filter_sql, filter.model, filter.url, has_metadata);
+    if has_metadata {
+        if let Some(model) = model_param(filter.model) {
+            filter_params.push(rusqlite::types::Value::Text(model));
         }
-        CapsulesFtsSchema::Missing => (
-            format!(
-                "SELECT COALESCE(s.session_handle, ''),
-                        s.adapter,
-                        {title_sql},
-                        c.search_text,
-                        s.source_id
-                 FROM sessions AS s
-                 JOIN capsules AS c ON c.source_id = s.source_id
-                 {join_sql}
-                 WHERE c.search_text LIKE '%' || ?1 || '%'
-                 ORDER BY s.updated_at DESC, s.source_id ASC
-                 LIMIT ?2"
-            ),
-            text.to_string(),
-        ),
+        if let Some(url) = url_param(filter.url) {
+            filter_params.push(rusqlite::types::Value::Text(url));
+        }
+    }
+
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    let sql = if let Some(text) = text {
+        let schema = capsules_fts_schema(db)?;
+        match schema {
+            CapsulesFtsSchema::MultiColumn | CapsulesFtsSchema::Legacy => {
+                let score_expr = match schema {
+                    CapsulesFtsSchema::MultiColumn => CAPSULES_FTS_BM25_EXPR,
+                    CapsulesFtsSchema::Legacy | CapsulesFtsSchema::Missing => "bm25(capsules_fts)",
+                };
+                let order_by = match sort {
+                    SortMode::Relevance => {
+                        format!("{score_expr} ASC, s.updated_at DESC, s.source_id ASC")
+                    }
+                    SortMode::Recent => {
+                        format!("s.updated_at DESC, {score_expr} ASC, s.source_id ASC")
+                    }
+                };
+                params.push(rusqlite::types::Value::Text(normalize_fts_query(text)));
+                params.extend(filter_params);
+                params.push(rusqlite::types::Value::Integer(limit));
+                format!(
+                    "SELECT COALESCE(s.session_handle, ''),
+                            s.adapter,
+                            {title_sql},
+                            c.search_text,
+                            s.source_id
+                     FROM capsules_fts
+                     JOIN sessions AS s ON s.source_id = capsules_fts.source_id
+                     JOIN capsules AS c ON c.source_id = s.source_id
+                     {join_sql}
+                     WHERE capsules_fts MATCH ?{filter_sql}
+                     ORDER BY {order_by}
+                     LIMIT ?"
+                )
+            }
+            CapsulesFtsSchema::Missing => {
+                params.push(rusqlite::types::Value::Text(text.to_string()));
+                params.extend(filter_params);
+                params.push(rusqlite::types::Value::Integer(limit));
+                format!(
+                    "SELECT COALESCE(s.session_handle, ''),
+                            s.adapter,
+                            {title_sql},
+                            c.search_text,
+                            s.source_id
+                     FROM sessions AS s
+                     JOIN capsules AS c ON c.source_id = s.source_id
+                     {join_sql}
+                     WHERE c.search_text LIKE '%' || ? || '%'{filter_sql}
+                     ORDER BY s.updated_at DESC, s.source_id ASC
+                     LIMIT ?"
+                )
+            }
+        }
+    } else {
+        params.extend(filter_params);
+        params.push(rusqlite::types::Value::Integer(limit));
+        format!(
+            "SELECT COALESCE(s.session_handle, ''),
+                    s.adapter,
+                    {title_sql},
+                    c.search_text,
+                    s.source_id
+             FROM sessions AS s
+             JOIN capsules AS c ON c.source_id = s.source_id
+             {join_sql}
+             WHERE 1 = 1{filter_sql}
+             ORDER BY s.updated_at DESC, s.source_id ASC
+             LIMIT ?"
+        )
     };
     let mut statement = db.prepare(&sql).map_err(storage)?;
     let mut rows = statement
-        .query(rusqlite::params![query_param, limit])
+        .query(rusqlite::params_from_iter(params.iter()))
         .map_err(|error| map_search(storage(error)))?;
     let mut found = Vec::new();
     while let Some(row) = rows.next().map_err(|error| map_search(storage(error)))? {
@@ -424,6 +549,50 @@ pub fn recall_index_sorted(
         }
     }
     Ok(found)
+}
+
+pub fn matches_metadata_filters(
+    db: &Connection,
+    source_id: &str,
+    model: Option<&str>,
+    url: Option<&str>,
+) -> Result<bool> {
+    let model = model_param(model);
+    let url = url_param(url);
+    if model.is_none() && url.is_none() {
+        return Ok(true);
+    }
+    if !table_exists(db, "session_metadata")? {
+        return Ok(false);
+    }
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT models_json, urls_json FROM session_metadata WHERE source_id = ?1",
+            [source_id],
+            |record| Ok((record.get(0)?, record.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((models_json, urls_json)) = row else {
+        return Ok(false);
+    };
+    if let Some(needle) = model {
+        if !models_json
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+        {
+            return Ok(false);
+        }
+    }
+    if let Some(needle) = url {
+        if !urls_json
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {

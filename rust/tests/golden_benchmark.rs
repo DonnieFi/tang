@@ -277,6 +277,8 @@ fn golden_30_query_benchmark_metrics_and_invariants() {
                 text: Some(text),
                 harness: None,
                 directory: None,
+                model: None,
+                url: None,
                 include_unavailable: false,
                 limit: 5,
                 sort: Some(sort_str),
@@ -559,6 +561,8 @@ fn controlled_ranking_weights_and_deterministic_tie_breakers() {
             text: Some("zephyr"),
             harness: None,
             directory: None,
+            model: None,
+            url: None,
             include_unavailable: false,
             limit: 10,
             sort: Some("relevance"),
@@ -584,6 +588,8 @@ fn controlled_ranking_weights_and_deterministic_tie_breakers() {
             text: Some("zephyr"),
             harness: None,
             directory: None,
+            model: None,
+            url: None,
             include_unavailable: false,
             limit: 10,
             sort: Some("recent"),
@@ -646,6 +652,8 @@ fn controlled_ranking_weights_and_deterministic_tie_breakers() {
             text: Some("quasar"),
             harness: None,
             directory: None,
+            model: None,
+            url: None,
             include_unavailable: false,
             limit: 10,
             sort: None,
@@ -695,6 +703,8 @@ fn controlled_ranking_weights_and_deterministic_tie_breakers() {
             text: Some("solstice"),
             harness: None,
             directory: None,
+            model: None,
+            url: None,
             include_unavailable: false,
             limit: 10,
             sort: Some("recent"),
@@ -824,6 +834,8 @@ fn shadow_fts5_migration_is_idempotent_and_readonly_legacy_safe() {
                 text: Some("lighthouse"),
                 harness: None,
                 directory: None,
+                model: None,
+                url: None,
                 include_unavailable: false,
                 limit: 10,
                 sort: Some("relevance"),
@@ -849,7 +861,7 @@ fn shadow_fts5_migration_is_idempotent_and_readonly_legacy_safe() {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
 
         let mut stmt = db.prepare("PRAGMA table_info(capsules_fts)").unwrap();
         let cols: Vec<String> = stmt
@@ -921,6 +933,8 @@ fn shadow_fts5_migration_is_idempotent_and_readonly_legacy_safe() {
                     text: Some(term),
                     harness: None,
                     directory: None,
+                    model: None,
+                    url: None,
                     include_unavailable: false,
                     limit: 10,
                     sort: None,
@@ -1025,6 +1039,8 @@ fn title_and_room_sync_and_cli_sort_flags_and_validation() {
             text: Some("Hyperion"),
             harness: None,
             directory: None,
+            model: None,
+            url: None,
             include_unavailable: false,
             limit: 10,
             sort: None,
@@ -1042,6 +1058,8 @@ fn title_and_room_sync_and_cli_sort_flags_and_validation() {
             text: Some("Hyperion"),
             harness: None,
             directory: None,
+            model: None,
+            url: None,
             include_unavailable: false,
             limit: 10,
             sort: None,
@@ -1070,6 +1088,8 @@ fn title_and_room_sync_and_cli_sort_flags_and_validation() {
             text: Some("aurora"),
             harness: None,
             directory: None,
+            model: None,
+            url: None,
             include_unavailable: false,
             limit: 10,
             sort: Some("alphabetical"),

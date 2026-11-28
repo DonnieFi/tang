@@ -24,6 +24,7 @@ pub mod index_openclaw;
 pub mod index_opencode;
 pub mod index_store;
 pub mod join;
+pub mod metadata;
 pub mod multiverse;
 pub mod project;
 pub mod project_purge;

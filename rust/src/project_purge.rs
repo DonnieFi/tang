@@ -23,6 +23,7 @@ pub fn purge_project(db: &mut Connection, project_key: &str) -> Result<(i64, i64
         "room_members",
         "wiki_refs",
         "capsule_embeddings",
+        "session_metadata",
     ] {
         if table_exists(&transaction, aux)? {
             let sql = format!(
@@ -35,6 +36,14 @@ pub fn purge_project(db: &mut Connection, project_key: &str) -> Result<(i64, i64
     }
     delete_project(&transaction, "capsules", project_key)?;
     delete_project(&transaction, "sessions", project_key)?;
+    if table_exists(&transaction, "session_metadata")? {
+        transaction
+            .execute(
+                "DELETE FROM session_metadata WHERE source_id NOT IN (SELECT source_id FROM sessions)",
+                [],
+            )
+            .map_err(storage)?;
+    }
     transaction.commit().map_err(storage)?;
     Ok((sessions, capsules, edges))
 }
@@ -119,6 +128,7 @@ fn table_exists(db: &Connection, table: &str) -> Result<bool> {
             | "room_members"
             | "wiki_refs"
             | "capsule_embeddings"
+            | "session_metadata"
     ) {
         return Ok(false);
     }

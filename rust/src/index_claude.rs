@@ -5,6 +5,7 @@ use crate::index_store::{
     file_updated_at, finish_session, load_checkpoint, write_sessions, Checkpoint, IndexScope,
     SessionDraft,
 };
+use crate::metadata::SessionMetadata;
 use crate::project::ProjectIdentity;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -124,6 +125,7 @@ fn read_transcript(
     let mut started: Option<String> = None;
     let mut updated: Option<String> = None;
     let mut recorded_cwd: Option<String> = None;
+    let mut session_meta = SessionMetadata::default();
     for (number, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -161,6 +163,22 @@ fn read_transcript(
                 }
             }
         }
+        if let Some(model) = row.get("model").and_then(Value::as_str) {
+            session_meta.add_model(model);
+        }
+        if let Some(model) = row
+            .get("message")
+            .and_then(|message| message.get("model"))
+            .and_then(Value::as_str)
+        {
+            session_meta.add_model(model);
+        }
+        if let Some(branch) = row.get("gitBranch").and_then(Value::as_str) {
+            session_meta.set_git_branch(branch);
+        }
+        if let Some(version) = row.get("version").and_then(Value::as_str) {
+            session_meta.set_harness_version(version);
+        }
         let role = match row.get("type").and_then(Value::as_str) {
             Some("user") => "user",
             Some("assistant") => "agent",
@@ -193,6 +211,7 @@ fn read_transcript(
         health: "unknown",
         title,
         turns,
+        metadata: session_meta,
     })
     .map(Some)
 }

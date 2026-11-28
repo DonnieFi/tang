@@ -69,11 +69,11 @@ Usage:
   tang index [--all] [--embed] [--embed-model MODEL] [--embed-endpoint URL] [--cwd DIR] [--database PATH] [--codex-home PATH] [--grok-home PATH] [--opencode-home PATH] [--cursor-home PATH] [--claude-home PATH] [--antigravity-home PATH] [--openclaw-home PATH] [--json]
   tang browse [--directory TEXT] [--harness NAME]
   tang catalog sync [--cwd DIR] [--database PATH] [--catalog PATH] [--json]
-  tang recall [QUERY] [--hybrid] [--embed-model MODEL] [--embed-endpoint URL] [--label NAME] [--category NAME] [--harness NAME] [--limit N]
+  tang recall [QUERY] [--hybrid] [--embed-model MODEL] [--embed-endpoint URL] [--label NAME] [--category NAME] [--harness NAME] [--model SUBSTR] [--url SUBSTR] [--limit N]
                [--sort relevance|recent] [--include-unavailable] [--json] [--catalog PATH] [--database PATH]
   tang label add|remove HANDLE LABEL [--catalog PATH]
   tang browse [--harness NAME] [--health STATE] [--since TS] [--until TS] [--cards] [--brief]
-  tang search QUERY [--harness NAME] [--health STATE] [--since TS] [--until TS] [--sort relevance|recent]
+  tang search [QUERY] [--harness NAME] [--model SUBSTR] [--url SUBSTR] [--health STATE] [--since TS] [--until TS] [--sort relevance|recent]
   tang context HANDLE... | tang context all [--for HANDLE]
   tang join|link --from HANDLE --into HANDLE | --current --current-native-id ID
   tang title HANDLE TITLE | tang title HANDLE --clear
@@ -906,6 +906,8 @@ fn discovery_query(flags: &Flags) -> crate::discovery::DiscoveryQuery<'_> {
         text: flags.query.as_deref(),
         harness: flags.harness.as_deref(),
         directory: flags.directory.as_deref(),
+        model: flags.model.as_deref(),
+        url: flags.url.as_deref(),
         include_unavailable: flags.include_unavailable || flags.exclude_current,
         limit: flags.limit.unwrap_or(20),
         sort: flags.sort.as_deref(),
@@ -1033,10 +1035,12 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         && flags.label.is_none()
         && flags.category.is_none()
         && flags.harness.is_none()
+        && flags.model.is_none()
+        && flags.url.is_none()
     {
         return Err(TangError::new(
             "empty-query",
-            "Provide a query or a label, category, or harness filter.",
+            "Provide a query or a label, category, harness, model, or url filter.",
         ));
     }
     let sort = crate::discovery::SortMode::parse_opt(flags.sort.as_deref())?;
@@ -1054,7 +1058,17 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             ));
         }
         let index = open_project_readonly(&database)?;
-        let hits = crate::discovery::recall_index_sorted(&index, query.as_str(), limit, sort)?;
+        let hits = crate::discovery::recall_index_filtered(
+            &index,
+            Some(query.as_str()).filter(|value| !value.trim().is_empty()),
+            &crate::discovery::IndexRecallFilter {
+                harness: flags.harness.as_deref(),
+                model: flags.model.as_deref(),
+                url: flags.url.as_deref(),
+            },
+            limit,
+            sort,
+        )?;
         if flags.json {
             let results: Vec<Value> = hits
                 .iter()
@@ -1094,7 +1108,7 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         return Ok(());
     }
-    let catalog_path = flags.catalog.unwrap_or_else(default_catalog_path);
+    let catalog_path = flags.catalog.clone().unwrap_or_else(default_catalog_path);
     if !catalog_path.is_file() {
         return Err(TangError::new(
             "catalog-missing",
@@ -1102,7 +1116,7 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         ));
     }
     let catalog = open_catalog(&catalog_path)?;
-    let hits = recall(
+    let mut hits = recall(
         &catalog,
         &RecallQuery {
             text: Some(query.as_str()).filter(|value| !value.is_empty()),
@@ -1114,6 +1128,26 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             sort: flags.sort.as_deref(),
         },
     )?;
+    if flags.model.is_some() || flags.url.is_some() {
+        let database = index_path(&flags);
+        if database.is_file() {
+            let index = open_project_readonly(&database)?;
+            let mut filtered = Vec::with_capacity(hits.len());
+            for hit in hits {
+                if crate::discovery::matches_metadata_filters(
+                    &index,
+                    &hit.source_id,
+                    flags.model.as_deref(),
+                    flags.url.as_deref(),
+                )? {
+                    filtered.push(hit);
+                }
+            }
+            hits = filtered;
+        } else {
+            hits.clear();
+        }
+    }
     if flags.json {
         writeln!(stdout, "{}", recall_json(flags.query.as_deref(), &hits)).map_err(io_error)?;
     } else if hits.is_empty() {
@@ -1228,6 +1262,8 @@ struct Flags {
     query: Option<String>,
     json: bool,
     harness: Option<String>,
+    model: Option<String>,
+    url: Option<String>,
     limit: Option<i64>,
     sort: Option<String>,
     include_unavailable: bool,
@@ -1305,6 +1341,8 @@ fn parse_flags_mode(
         query: None,
         json: false,
         harness: None,
+        model: None,
+        url: None,
         limit: None,
         sort: None,
         include_unavailable: false,
@@ -1399,6 +1437,10 @@ fn parse_flags_mode(
             flags.cwd = Some(PathBuf::from(value));
         } else if let Some(value) = flag_value(args, &mut index, "--harness")? {
             flags.harness = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--model")? {
+            flags.model = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--url")? {
+            flags.url = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--from")? {
             flags.sources.push(value);
         } else if let Some(value) = flag_value(args, &mut index, "--into")? {

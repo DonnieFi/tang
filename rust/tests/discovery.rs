@@ -59,6 +59,7 @@ fn saved(
             .iter()
             .map(|(role, text)| ((*role).to_string(), (*text).to_string()))
             .collect(),
+        metadata: tang::metadata::SessionMetadata::default(),
     })
     .unwrap_or_else(|error| panic!("finish session: {error}"))
 }
@@ -92,6 +93,8 @@ fn ask<'a>(
         text,
         harness,
         directory: None,
+        model: None,
+        url: None,
         include_unavailable,
         limit,
         sort: None,

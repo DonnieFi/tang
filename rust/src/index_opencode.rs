@@ -6,6 +6,7 @@ use crate::index_store::{
     finish_session, load_checkpoint, write_sessions, Checkpoint, IndexScope, SavedSession,
     SessionDraft,
 };
+use crate::metadata::{SessionMetadata, TokenUsage};
 use crate::project::ProjectIdentity;
 use crate::timeutil::rfc3339_secs;
 use rusqlite::{Connection, OpenFlags};
@@ -289,12 +290,23 @@ fn read_v2_sessions(
             })
             .map_err(storage)?;
         let mut turns = Vec::new();
+        let mut session_meta = SessionMetadata::default();
+        let mut tokens_acc: Option<TokenUsage> = None;
+        let mut cost_acc: Option<f64> = None;
         for row in rows {
             let (msg_type, raw) = row.map_err(storage)?;
             if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                extract_opencode_message_metadata(
+                    &value,
+                    &mut session_meta,
+                    &mut tokens_acc,
+                    &mut cost_acc,
+                );
                 extract_v2_message_turns(&msg_type, &value, &mut turns);
             }
         }
+        session_meta.tokens = tokens_acc;
+        session_meta.cost_usd = cost_acc;
         if turns.is_empty() && title.as_deref().map(str::trim).unwrap_or("").is_empty() {
             *out.skipped += 1;
             continue;
@@ -313,6 +325,7 @@ fn read_v2_sessions(
             health: "unknown",
             title,
             turns,
+            metadata: session_meta,
         }) {
             Ok(record) => {
                 out.checkpoint
@@ -384,7 +397,7 @@ fn read_v1_sessions(
 
     let mut part_stmt = connection
         .prepare(
-            "SELECT m.data, p.data
+            "SELECT m.id, m.data, p.data
              FROM message AS m
              JOIN part AS p ON p.message_id = m.id
              WHERE m.session_id = ?1 AND m.data IS NOT NULL AND p.data IS NOT NULL
@@ -415,15 +428,31 @@ fn read_v1_sessions(
 
         let rows = part_stmt
             .query_map([&native_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .map_err(storage)?;
         let mut turns = Vec::new();
+        let mut seen_messages = HashSet::new();
+        let mut session_meta = SessionMetadata::default();
+        let mut tokens_acc: Option<TokenUsage> = None;
+        let mut cost_acc: Option<f64> = None;
         for row in rows {
-            let (msg_raw, part_raw) = row.map_err(storage)?;
+            let (msg_id, msg_raw, part_raw) = row.map_err(storage)?;
             let Ok(msg) = serde_json::from_str::<Value>(&msg_raw) else {
                 continue;
             };
+            if seen_messages.insert(msg_id) {
+                extract_opencode_message_metadata(
+                    &msg,
+                    &mut session_meta,
+                    &mut tokens_acc,
+                    &mut cost_acc,
+                );
+            }
             let role = match msg.get("role").and_then(Value::as_str) {
                 Some("user") => "user",
                 Some("assistant") => "agent",
@@ -441,6 +470,8 @@ fn read_v1_sessions(
                 }
             }
         }
+        session_meta.tokens = tokens_acc;
+        session_meta.cost_usd = cost_acc;
         if turns.is_empty() && title.as_deref().map(str::trim).unwrap_or("").is_empty() {
             *out.skipped += 1;
             continue;
@@ -459,6 +490,7 @@ fn read_v1_sessions(
             health: "unknown",
             title,
             turns,
+            metadata: session_meta,
         }) {
             Ok(record) => {
                 out.checkpoint
@@ -557,6 +589,111 @@ pub(crate) fn extract_export_turns(value: &Value) -> Vec<(String, String)> {
     turns
 }
 
+fn extract_opencode_message_metadata(
+    value: &Value,
+    meta: &mut SessionMetadata,
+    tokens_acc: &mut Option<TokenUsage>,
+    cost_acc: &mut Option<f64>,
+) {
+    let nested_meta = value.get("metadata");
+    for container in [Some(value), nested_meta].into_iter().flatten() {
+        if let Some(model_id) = container
+            .get("modelID")
+            .or_else(|| container.get("modelId"))
+            .and_then(Value::as_str)
+        {
+            meta.add_model(model_id);
+        }
+        if let Some(provider_id) = container
+            .get("providerID")
+            .or_else(|| container.get("providerId"))
+            .or_else(|| container.get("provider"))
+            .and_then(Value::as_str)
+        {
+            meta.add_provider(provider_id);
+        }
+        match container.get("model") {
+            Some(Value::String(model)) => meta.add_model(model),
+            Some(Value::Object(obj)) => {
+                if let Some(id) = obj
+                    .get("modelID")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    meta.add_model(id);
+                }
+                if let Some(provider) = obj
+                    .get("providerID")
+                    .or_else(|| obj.get("providerId"))
+                    .and_then(Value::as_str)
+                {
+                    meta.add_provider(provider);
+                }
+                if let Some(variant) = obj.get("variant").and_then(Value::as_str) {
+                    meta.set_reasoning_effort(variant);
+                }
+            }
+            _ => {}
+        }
+        if let Some(effort) = container
+            .get("reasoning_effort")
+            .or_else(|| container.get("variant"))
+            .and_then(Value::as_str)
+        {
+            meta.set_reasoning_effort(effort);
+        }
+    }
+    if let Some(tokens_val) = value
+        .get("tokens")
+        .or_else(|| nested_meta.and_then(|m| m.get("tokens")))
+    {
+        if let Some(usage) = TokenUsage::from_json(tokens_val) {
+            match tokens_acc {
+                Some(acc) => acc.add_assign(&usage),
+                None => *tokens_acc = Some(usage),
+            }
+        }
+    }
+    if let Some(cost) = value
+        .get("cost")
+        .or_else(|| nested_meta.and_then(|m| m.get("cost")))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        *cost_acc = Some(cost_acc.unwrap_or(0.0) + cost);
+    }
+}
+
+fn extract_export_metadata(info: &Value, root: &Value) -> SessionMetadata {
+    let mut meta = SessionMetadata::default();
+    if let Some(version) = info.get("version").and_then(Value::as_str) {
+        meta.set_harness_version(version);
+    }
+    let mut info_tokens: Option<TokenUsage> = None;
+    let mut info_cost: Option<f64> = None;
+    extract_opencode_message_metadata(info, &mut meta, &mut info_tokens, &mut info_cost);
+
+    let mut msg_tokens: Option<TokenUsage> = None;
+    let mut msg_cost: Option<f64> = None;
+    if let Some(messages) = root.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            let source = message.get("info").unwrap_or(message);
+            extract_opencode_message_metadata(source, &mut meta, &mut msg_tokens, &mut msg_cost);
+        }
+    }
+    meta.tokens = match (msg_tokens, info_tokens) {
+        (Some(m), Some(i)) if m.is_zero() && !i.is_zero() => Some(i),
+        (Some(m), _) => Some(m),
+        (None, i) => i,
+    };
+    meta.cost_usd = match (msg_cost, info_cost) {
+        (Some(m), Some(i)) if m == 0.0 && i > 0.0 => Some(i),
+        (Some(m), _) => Some(m),
+        (None, i) => i,
+    };
+    meta
+}
+
 fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
     let found: Option<i64> = connection
         .query_row(
@@ -644,6 +781,7 @@ fn read_export(path: &Path, namespace: &str) -> std::result::Result<Option<Saved
         ));
     }
     let turns = extract_export_turns(&value);
+    let session_meta = extract_export_metadata(info, &value);
     let fingerprint = format!("{:x}", Sha256::digest(&bytes));
     let locator = path.to_string_lossy();
     let started = created.unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
@@ -660,6 +798,7 @@ fn read_export(path: &Path, namespace: &str) -> std::result::Result<Option<Saved
         health: "unknown",
         title,
         turns,
+        metadata: session_meta,
     })
     .map(Some)
 }

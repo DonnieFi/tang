@@ -5,6 +5,7 @@ use crate::index_store::{
     file_updated_at, finish_session, load_checkpoint, write_sessions, Checkpoint, IndexScope,
     SessionDraft,
 };
+use crate::metadata::SessionMetadata;
 use crate::project::ProjectIdentity;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -127,6 +128,7 @@ fn read_transcript(
     let mut turns = Vec::new();
     let mut started: Option<String> = None;
     let mut updated: Option<String> = None;
+    let mut session_meta = SessionMetadata::default();
     for (number, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -142,6 +144,13 @@ fn read_transcript(
                 continue;
             }
         };
+        if let Some(model) = row
+            .get("model")
+            .or_else(|| row.get("message").and_then(|m| m.get("model")))
+            .and_then(Value::as_str)
+        {
+            session_meta.add_model(model);
+        }
         if let Some(timestamp) = row_timestamp(&row) {
             if started
                 .as_deref()
@@ -188,6 +197,9 @@ fn read_transcript(
         if let Some(revised) = sidecar.updated {
             updated = Some(revised);
         }
+        if let Some(model) = sidecar.model {
+            session_meta.add_model(&model);
+        }
     }
     let fallback = file_updated_at(path);
     let started = started.unwrap_or_else(|| fallback.clone());
@@ -206,12 +218,14 @@ fn read_transcript(
         health: "unknown",
         title: None,
         turns,
+        metadata: session_meta,
     })
 }
 
 struct SidecarTimes {
     started: Option<String>,
     updated: Option<String>,
+    model: Option<String>,
     bytes: Vec<u8>,
 }
 
@@ -249,6 +263,12 @@ fn sidecar_times(
     Some(SidecarTimes {
         started: epoch_millis(value.get("createdAtMs")),
         updated: epoch_millis(value.get("updatedAtMs")),
+        model: value
+            .get("model")
+            .or_else(|| value.get("modelName"))
+            .or_else(|| value.get("modelId"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         bytes,
     })
 }

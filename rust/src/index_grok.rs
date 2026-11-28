@@ -5,6 +5,7 @@ use crate::index_store::{
     finish_session, load_checkpoint, write_sessions, Checkpoint, IndexScope, SavedSession,
     SessionDraft,
 };
+use crate::metadata::SessionMetadata;
 use crate::project::ProjectIdentity;
 use crate::timeutil::rfc3339_secs;
 use serde_json::Value;
@@ -186,6 +187,21 @@ fn read_session(session_dir: &Path, namespace: &str) -> std::result::Result<Pars
         .as_ref()
         .and_then(|summary| summary.get("generated_title").and_then(Value::as_str))
         .map(str::to_string);
+    let mut session_meta = SessionMetadata::default();
+    if let Some(summary) = summary.as_ref() {
+        if let Some(model) = summary.get("current_model_id").and_then(Value::as_str) {
+            session_meta.add_model(model);
+        }
+        if let Some(effort) = summary.get("reasoning_effort").and_then(Value::as_str) {
+            session_meta.set_reasoning_effort(effort);
+        }
+        if let Some(branch) = summary.get("head_branch").and_then(Value::as_str) {
+            session_meta.set_git_branch(branch);
+        }
+        if let Some(commit) = summary.get("head_commit").and_then(Value::as_str) {
+            session_meta.set_git_commit(commit);
+        }
+    }
     let updates = session_dir.join("updates.jsonl");
     let updates_present = present_file(&updates, "updates")?;
     let update_bytes = if updates_present {
@@ -225,6 +241,7 @@ fn read_session(session_dir: &Path, namespace: &str) -> std::result::Result<Pars
         health: "unknown",
         title,
         turns,
+        metadata: session_meta,
     })?;
     Ok(ParsedSession {
         saved: Some(saved),

@@ -4,6 +4,7 @@ use crate::error::{storage, Result, TangError};
 use crate::index_store::{
     finish_session, load_checkpoint, write_sessions, Checkpoint, IndexScope, SessionDraft,
 };
+use crate::metadata::SessionMetadata;
 use crate::project::ProjectIdentity;
 use crate::timeutil::rfc3339_secs;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -199,6 +200,7 @@ fn read_agent_database(
         }
         let events = read_events(&connection, &session_id)?;
         let turns = visible_turns(&events);
+        let session_meta = extract_openclaw_metadata(&events);
         let started =
             rfc3339_secs(((started_millis.or(created_at).unwrap_or(0)).max(0) / 1000) as u64);
         let updated_millis = [updated_at, last_activity, started_millis, created_at]
@@ -220,6 +222,7 @@ fn read_agent_database(
             health: "unknown",
             title,
             turns,
+            metadata: session_meta,
         }) {
             Ok(record) => {
                 read.checkpoint
@@ -272,6 +275,42 @@ fn read_events(connection: &Connection, session_id: &str) -> Result<Vec<Value>> 
         .into_iter()
         .filter_map(|text| serde_json::from_str(&text).ok())
         .collect())
+}
+
+fn extract_openclaw_metadata(events: &[Value]) -> SessionMetadata {
+    let mut meta = SessionMetadata::default();
+    for event in events {
+        for container in [Some(event), event.get("message"), event.get("payload")]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(model) = container
+                .get("model")
+                .or_else(|| container.get("modelId"))
+                .or_else(|| container.get("model_id"))
+                .and_then(Value::as_str)
+            {
+                meta.add_model(model);
+            }
+            if let Some(provider) = container
+                .get("provider")
+                .or_else(|| container.get("providerId"))
+                .or_else(|| container.get("provider_id"))
+                .and_then(Value::as_str)
+            {
+                meta.add_provider(provider);
+            }
+            if let Some(effort) = container
+                .get("reasoning_effort")
+                .or_else(|| container.get("reasoningEffort"))
+                .or_else(|| container.get("thinkingLevel"))
+                .and_then(Value::as_str)
+            {
+                meta.set_reasoning_effort(effort);
+            }
+        }
+    }
+    meta
 }
 
 fn recorded_directory(events: &[Value]) -> Option<String> {
