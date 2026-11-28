@@ -88,7 +88,7 @@ Usage:
   tang room remove ROOM TARGET... [--database PATH] [--json]
   tang room list [--database PATH] [--json]
   tang room show ROOM [--database PATH] [--json]
-  tang room --suggest [--embed-model MODEL] [--database PATH] [--json]
+  tang room --suggest [--limit N] [--min-cosine F] [--max-clusters N] [--embed-model MODEL] [--database PATH] [--json]
   tang export bundle (ROOM | --sources TARGET...) [--out PATH] [--database PATH] [--json]
   tang wiki init [--dir PATH | --openclaw | --standalone] [--mode karpathy|obsidian] [--config PATH] [--json]
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
@@ -1790,14 +1790,16 @@ Usage:
   tang room remove ROOM TARGET... [--database PATH] [--json]
   tang room list [--database PATH] [--json]
   tang room show ROOM [--database PATH] [--json]
-  tang room --suggest [--embed-model MODEL] [--database PATH] [--json]
+  tang room --suggest [--limit N] [--min-cosine F] [--max-clusters N] [--embed-model MODEL] [--database PATH] [--json]
 
 Notes:
   - Targets accept a globally unique source_id, project-qualified <wing>/<HANDLE>, or unambiguous bare HANDLE.
   - Rooms are many-to-many topic groupings and never create continuation_edges.
   - `tang room --suggest` is strictly read-only. It proposes room tags from
-    centroids, flags members that drift, and lists emerging clusters. It does
-    not insert, update, or delete rows, and it does not call Ollama.
+    centroids, flags members that drift, and lists bounded emerging clusters.
+    It does not insert, update, or delete rows, and it does not call Ollama.
+  - Suggest bounds: --limit N (1..=100, default 10 per room), --min-cosine F
+    (0.0..=1.0, default 0.72), --max-clusters N (0..=50, default 10).
 ";
 
 const EXPORT_HELP: &str = "\
@@ -2075,16 +2077,37 @@ struct RoomFlags {
     database: Option<PathBuf>,
     description: Option<String>,
     embed_model: Option<String>,
+    limit: Option<usize>,
+    min_cosine: Option<f32>,
+    max_clusters: Option<usize>,
     json: bool,
     help: bool,
     positionals: Vec<String>,
 }
 
-fn reject_room_embed_model(flags: &RoomFlags) -> Result<()> {
+fn reject_room_suggest_flags(flags: &RoomFlags) -> Result<()> {
     if flags.embed_model.is_some() {
         return Err(TangError::new(
             "invalid-argument",
             "--embed-model is only valid with tang room --suggest.",
+        ));
+    }
+    if flags.limit.is_some() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "--limit is only valid with tang room --suggest.",
+        ));
+    }
+    if flags.min_cosine.is_some() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "--min-cosine is only valid with tang room --suggest.",
+        ));
+    }
+    if flags.max_clusters.is_some() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "--max-clusters is only valid with tang room --suggest.",
         ));
     }
     Ok(())
@@ -2105,6 +2128,48 @@ fn parse_room_flags(args: &[String]) -> Result<RoomFlags> {
             flags.description = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--embed-model")? {
             flags.embed_model = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--limit")? {
+            let parsed: usize = value.parse().map_err(|_| {
+                TangError::new(
+                    "invalid-limit",
+                    "Suggest --limit must be an integer between 1 and 100.",
+                )
+            })?;
+            if !(1..=100).contains(&parsed) {
+                return Err(TangError::new(
+                    "invalid-limit",
+                    "Suggest --limit must be between 1 and 100.",
+                ));
+            }
+            flags.limit = Some(parsed);
+        } else if let Some(value) = flag_value(args, &mut index, "--min-cosine")? {
+            let parsed: f32 = value.parse().map_err(|_| {
+                TangError::new(
+                    "invalid-argument",
+                    "Suggest --min-cosine must be a number between 0.0 and 1.0.",
+                )
+            })?;
+            if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "Suggest --min-cosine must be between 0.0 and 1.0.",
+                ));
+            }
+            flags.min_cosine = Some(parsed);
+        } else if let Some(value) = flag_value(args, &mut index, "--max-clusters")? {
+            let parsed: usize = value.parse().map_err(|_| {
+                TangError::new(
+                    "invalid-argument",
+                    "Suggest --max-clusters must be an integer between 0 and 50.",
+                )
+            })?;
+            if parsed > 50 {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "Suggest --max-clusters must be between 0 and 50.",
+                ));
+            }
+            flags.max_clusters = Some(parsed);
         } else if arg.starts_with('-') {
             return Err(TangError::new(
                 "unknown-flag",
@@ -2130,7 +2195,7 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         "add" => {
             let flags = parse_room_flags(&args[1..])?;
-            reject_room_embed_model(&flags)?;
+            reject_room_suggest_flags(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());
@@ -2160,7 +2225,7 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         "remove" => {
             let flags = parse_room_flags(&args[1..])?;
-            reject_room_embed_model(&flags)?;
+            reject_room_suggest_flags(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());
@@ -2191,7 +2256,7 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         "list" => {
             let flags = parse_room_flags(&args[1..])?;
-            reject_room_embed_model(&flags)?;
+            reject_room_suggest_flags(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());
@@ -2233,8 +2298,18 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             let model = flags
                 .embed_model
                 .unwrap_or_else(|| crate::embed::DEFAULT_EMBED_MODEL.to_string());
+            let mut options = crate::embed::RoomSuggestOptions::default();
+            if let Some(limit) = flags.limit {
+                options.limit_per_room = limit;
+            }
+            if let Some(min_cosine) = flags.min_cosine {
+                options.min_cosine = min_cosine;
+            }
+            if let Some(max_clusters) = flags.max_clusters {
+                options.max_clusters = max_clusters;
+            }
             let conn = open_project_readonly(&database)?;
-            let report = crate::embed::suggest_rooms(&conn, &model)?;
+            let report = crate::embed::suggest_rooms_with_options(&conn, &model, options)?;
             if flags.json {
                 writeln!(stdout, "{}", crate::embed::suggest_json(&report)).map_err(io_error)?;
             } else {
@@ -2244,7 +2319,7 @@ fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         }
         "show" => {
             let flags = parse_room_flags(&args[1..])?;
-            reject_room_embed_model(&flags)?;
+            reject_room_suggest_flags(&flags)?;
             if flags.help {
                 writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
                 return Ok(());

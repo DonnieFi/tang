@@ -45,11 +45,17 @@ pub const COSINE_FLOOR: f32 = 0.645;
 pub const RRF_K: f64 = 60.0;
 
 /// Propose a room when a non-member's cosine to the room centroid is at least this.
-pub const SUGGEST_MIN_COSINE: f32 = 0.55;
+pub const SUGGEST_MIN_COSINE: f32 = 0.72;
 /// Flag drift when a member's leave-one-out centroid cosine is strictly below this.
-pub const DRIFT_MAX_COSINE: f32 = 0.35;
-/// Single-link threshold for emerging clusters among sessions that belong to no room.
-pub const CLUSTER_MIN_COSINE: f32 = 0.80;
+pub const DRIFT_MAX_COSINE: f32 = 0.45;
+/// Complete-linkage threshold for emerging clusters among sessions that belong to no room.
+pub const CLUSTER_MIN_COSINE: f32 = 0.85;
+/// Default maximum room suggestions returned per room.
+pub const DEFAULT_SUGGEST_LIMIT_PER_ROOM: usize = 10;
+/// Default maximum number of emerging clusters returned.
+pub const DEFAULT_SUGGEST_MAX_CLUSTERS: usize = 10;
+/// Default maximum number of members in a single emerging cluster.
+pub const DEFAULT_SUGGEST_MAX_CLUSTER_SIZE: usize = 25;
 
 const MAX_HTTP_RESPONSE: usize = 8 * 1024 * 1024;
 
@@ -98,9 +104,45 @@ impl EmbedReport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomSuggestOptions {
+    pub limit_per_room: usize,
+    pub max_clusters: usize,
+    pub max_cluster_size: usize,
+    pub min_cosine: f32,
+    pub drift_max_cosine: f32,
+    pub cluster_min_cosine: f32,
+}
+
+impl Default for RoomSuggestOptions {
+    fn default() -> Self {
+        Self {
+            limit_per_room: DEFAULT_SUGGEST_LIMIT_PER_ROOM,
+            max_clusters: DEFAULT_SUGGEST_MAX_CLUSTERS,
+            max_cluster_size: DEFAULT_SUGGEST_MAX_CLUSTER_SIZE,
+            min_cosine: SUGGEST_MIN_COSINE,
+            drift_max_cosine: DRIFT_MAX_COSINE,
+            cluster_min_cosine: CLUSTER_MIN_COSINE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMember {
+    pub source_id: String,
+    pub handle: String,
+    pub harness: String,
+    pub title: String,
+    pub canonical_wing: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RoomSuggestion {
     pub source_id: String,
+    pub handle: String,
+    pub harness: String,
+    pub title: String,
+    pub canonical_wing: String,
     pub room: String,
     pub cosine: f32,
 }
@@ -108,6 +150,10 @@ pub struct RoomSuggestion {
 #[derive(Debug, Clone)]
 pub struct RoomDrift {
     pub source_id: String,
+    pub handle: String,
+    pub harness: String,
+    pub title: String,
+    pub canonical_wing: String,
     pub room: String,
     pub cosine: f32,
 }
@@ -115,12 +161,15 @@ pub struct RoomDrift {
 #[derive(Debug, Clone)]
 pub struct EmergingCluster {
     pub members: Vec<String>,
+    pub member_details: Vec<ClusterMember>,
     pub min_cosine: f32,
+    pub mean_cosine: f32,
 }
 
 #[derive(Debug, Clone)]
 pub struct RoomSuggestReport {
     pub model: String,
+    pub total_candidates: usize,
     pub suggestions: Vec<RoomSuggestion>,
     pub drift: Vec<RoomDrift>,
     pub emerging_clusters: Vec<EmergingCluster>,
@@ -819,6 +868,15 @@ pub fn reciprocal_rank_fusion(
 }
 
 pub fn suggest_rooms(conn: &Connection, model: &str) -> Result<RoomSuggestReport> {
+    suggest_rooms_with_options(conn, model, RoomSuggestOptions::default())
+}
+
+pub fn suggest_rooms_with_options(
+    conn: &Connection,
+    model: &str,
+    options: RoomSuggestOptions,
+) -> Result<RoomSuggestReport> {
+    validate_suggest_options(&options)?;
     let aligned = load_aligned_embeddings(conn, model)?;
     if aligned.is_empty() {
         return Err(embeddings_required());
@@ -835,8 +893,9 @@ pub fn suggest_rooms(conn: &Connection, model: &str) -> Result<RoomSuggestReport
         }
     }
 
-    let mut suggestions = Vec::new();
-    let mut drift = Vec::new();
+    let mut raw_suggestions: Vec<(&str, String, f32)> = Vec::new();
+    let mut total_candidates = 0usize;
+    let mut raw_drift: Vec<(&str, String, f32)> = Vec::new();
     for (room, members) in &membership {
         let present: Vec<&str> = members
             .iter()
@@ -846,55 +905,64 @@ pub fn suggest_rooms(conn: &Connection, model: &str) -> Result<RoomSuggestReport
         if present.is_empty() {
             continue;
         }
+        let present_set: BTreeSet<&str> = present.iter().copied().collect();
         let units: Vec<&[f32]> = present.iter().map(|source_id| by_id[source_id]).collect();
         if let Some(centroid) = mean_unit(&units) {
-            for (source_id, vector) in &by_id {
-                if present.iter().any(|member| member == source_id) {
+            let mut room_candidates: Vec<(&str, f32)> = Vec::new();
+            for (&source_id, vector) in &by_id {
+                if present_set.contains(source_id) {
                     continue;
                 }
                 let score = cosine_unit(&centroid, vector);
-                if score >= SUGGEST_MIN_COSINE {
-                    suggestions.push(RoomSuggestion {
-                        source_id: (*source_id).to_string(),
-                        room: room.clone(),
-                        cosine: score,
-                    });
+                if score >= options.min_cosine {
+                    room_candidates.push((source_id, score));
                 }
+            }
+            total_candidates += room_candidates.len();
+            room_candidates.sort_by(|left, right| {
+                right.1.total_cmp(&left.1).then_with(|| left.0.cmp(right.0))
+            });
+            room_candidates.truncate(options.limit_per_room);
+            for (source_id, score) in room_candidates {
+                raw_suggestions.push((source_id, room.clone(), score));
             }
         }
         if present.len() >= 2 {
-            for (index, source_id) in present.iter().enumerate() {
-                let mut others = Vec::with_capacity(present.len() - 1);
-                for (other_index, other) in present.iter().enumerate() {
-                    if other_index != index {
-                        others.push(by_id[other]);
+            let dims = units[0].len();
+            if dims > 0 && units.iter().all(|v| v.len() == dims) {
+                let mut sum = vec![0.0f32; dims];
+                for vector in &units {
+                    for (slot, value) in sum.iter_mut().zip(vector.iter()) {
+                        *slot += *value;
                     }
                 }
-                if let Some(centroid) = mean_unit(&others) {
-                    let score = cosine_unit(&centroid, by_id[source_id]);
-                    if score < DRIFT_MAX_COSINE {
-                        drift.push(RoomDrift {
-                            source_id: (*source_id).to_string(),
-                            room: room.clone(),
-                            cosine: score,
-                        });
+                let mut leave_one_out = vec![0.0f32; dims];
+                for (index, &source_id) in present.iter().enumerate() {
+                    let vector = units[index];
+                    for d in 0..dims {
+                        leave_one_out[d] = sum[d] - vector[d];
+                    }
+                    let centroid = l2_normalize(&leave_one_out);
+                    let score = cosine_unit(&centroid, vector);
+                    if score < options.drift_max_cosine {
+                        raw_drift.push((source_id, room.clone(), score));
                     }
                 }
             }
         }
     }
-    suggestions.sort_by(|left, right| {
+    raw_suggestions.sort_by(|left, right| {
         right
-            .cosine
-            .total_cmp(&left.cosine)
-            .then_with(|| left.source_id.cmp(&right.source_id))
-            .then_with(|| left.room.cmp(&right.room))
+            .2
+            .total_cmp(&left.2)
+            .then_with(|| left.0.cmp(right.0))
+            .then_with(|| left.1.cmp(&right.1))
     });
-    drift.sort_by(|left, right| {
-        left.cosine
-            .total_cmp(&right.cosine)
-            .then_with(|| left.source_id.cmp(&right.source_id))
-            .then_with(|| left.room.cmp(&right.room))
+    raw_drift.sort_by(|left, right| {
+        left.2
+            .total_cmp(&right.2)
+            .then_with(|| left.0.cmp(right.0))
+            .then_with(|| left.1.cmp(&right.1))
     });
 
     let mut unassigned: Vec<&str> = by_id
@@ -903,14 +971,183 @@ pub fn suggest_rooms(conn: &Connection, model: &str) -> Result<RoomSuggestReport
         .filter(|source_id| !in_any_room.contains(source_id))
         .collect();
     unassigned.sort_unstable();
-    let emerging_clusters = emerging_clusters(&unassigned, &by_id);
+    let raw_clusters = emerging_clusters(&unassigned, &by_id, options);
+
+    let mut needed_ids: BTreeSet<&str> = BTreeSet::new();
+    for (source_id, _, _) in &raw_suggestions {
+        needed_ids.insert(*source_id);
+    }
+    for (source_id, _, _) in &raw_drift {
+        needed_ids.insert(*source_id);
+    }
+    for cluster in &raw_clusters {
+        for source_id in &cluster.members {
+            needed_ids.insert(source_id.as_str());
+        }
+    }
+    let metadata = load_session_metadata(conn, &needed_ids)?;
+
+    let suggestions = raw_suggestions
+        .into_iter()
+        .map(|(source_id, room, cosine)| {
+            let meta = metadata.get(source_id);
+            RoomSuggestion {
+                source_id: source_id.to_string(),
+                handle: meta.map(|m| m.handle.clone()).unwrap_or_default(),
+                harness: meta.map(|m| m.harness.clone()).unwrap_or_default(),
+                title: meta.map(|m| m.title.clone()).unwrap_or_default(),
+                canonical_wing: meta.map(|m| m.canonical_wing.clone()).unwrap_or_default(),
+                room,
+                cosine,
+            }
+        })
+        .collect();
+
+    let drift = raw_drift
+        .into_iter()
+        .map(|(source_id, room, cosine)| {
+            let meta = metadata.get(source_id);
+            RoomDrift {
+                source_id: source_id.to_string(),
+                handle: meta.map(|m| m.handle.clone()).unwrap_or_default(),
+                harness: meta.map(|m| m.harness.clone()).unwrap_or_default(),
+                title: meta.map(|m| m.title.clone()).unwrap_or_default(),
+                canonical_wing: meta.map(|m| m.canonical_wing.clone()).unwrap_or_default(),
+                room,
+                cosine,
+            }
+        })
+        .collect();
+
+    let emerging_clusters = raw_clusters
+        .into_iter()
+        .map(|cluster| {
+            let member_details = cluster
+                .members
+                .iter()
+                .map(|source_id| {
+                    let meta = metadata.get(source_id.as_str());
+                    ClusterMember {
+                        source_id: source_id.clone(),
+                        handle: meta.map(|m| m.handle.clone()).unwrap_or_default(),
+                        harness: meta.map(|m| m.harness.clone()).unwrap_or_default(),
+                        title: meta.map(|m| m.title.clone()).unwrap_or_default(),
+                        canonical_wing: meta.map(|m| m.canonical_wing.clone()).unwrap_or_default(),
+                    }
+                })
+                .collect();
+            EmergingCluster {
+                members: cluster.members,
+                member_details,
+                min_cosine: cluster.min_cosine,
+                mean_cosine: cluster.mean_cosine,
+            }
+        })
+        .collect();
 
     Ok(RoomSuggestReport {
         model: model.to_string(),
+        total_candidates,
         suggestions,
         drift,
         emerging_clusters,
     })
+}
+
+fn validate_suggest_options(options: &RoomSuggestOptions) -> Result<()> {
+    if !options.min_cosine.is_finite() || !(0.0..=1.0).contains(&options.min_cosine) {
+        return Err(TangError::new(
+            "invalid-argument",
+            "min_cosine must be a finite number between 0.0 and 1.0.",
+        ));
+    }
+    if !options.cluster_min_cosine.is_finite() || !(0.0..=1.0).contains(&options.cluster_min_cosine)
+    {
+        return Err(TangError::new(
+            "invalid-argument",
+            "cluster_min_cosine must be a finite number between 0.0 and 1.0.",
+        ));
+    }
+    if !options.drift_max_cosine.is_finite() || !(-1.0..=1.0).contains(&options.drift_max_cosine) {
+        return Err(TangError::new(
+            "invalid-argument",
+            "drift_max_cosine must be a finite number between -1.0 and 1.0.",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionMeta {
+    handle: String,
+    harness: String,
+    title: String,
+    canonical_wing: String,
+}
+
+fn load_session_metadata(
+    conn: &Connection,
+    ids: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, SessionMeta>> {
+    if ids.is_empty() || !table_exists(conn, "sessions")? {
+        return Ok(BTreeMap::new());
+    }
+    let has_wing = table_has_column(conn, "sessions", "canonical_wing")?;
+    let has_overrides = table_exists(conn, "session_overrides")?;
+    let wing_expr = if has_wing {
+        "COALESCE(s.canonical_wing, '')"
+    } else {
+        "''"
+    };
+    let title_expr = if has_overrides {
+        "COALESCE(NULLIF(o.custom_title, ''), NULLIF(s.title, ''), '')"
+    } else {
+        "COALESCE(NULLIF(s.title, ''), '')"
+    };
+    let override_join = if has_overrides {
+        "LEFT JOIN session_overrides AS o ON o.source_id = s.source_id AND o.project_key = s.project_key"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COALESCE(s.session_handle, ''),
+                COALESCE(s.adapter, ''),
+                {title_expr},
+                {wing_expr}
+         FROM sessions AS s
+         {override_join}
+         WHERE s.source_id = ?1"
+    );
+    let mut statement = conn.prepare(&sql).map_err(storage)?;
+    let mut map = BTreeMap::new();
+    for source_id in ids {
+        let row = statement
+            .query_row([source_id], |record| {
+                Ok(SessionMeta {
+                    handle: record.get(0)?,
+                    harness: record.get(1)?,
+                    title: record.get(2)?,
+                    canonical_wing: record.get(3)?,
+                })
+            })
+            .optional()
+            .map_err(storage)?;
+        if let Some(meta) = row {
+            map.insert((*source_id).to_string(), meta);
+        }
+    }
+    Ok(map)
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut statement = conn.prepare(&sql).map_err(storage)?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    Ok(columns.iter().any(|name| name == column))
 }
 
 pub fn suggest_json(report: &RoomSuggestReport) -> String {
@@ -919,9 +1156,13 @@ pub fn suggest_json(report: &RoomSuggestReport) -> String {
         .iter()
         .map(|row| {
             json!({
+                "canonical_wing": row.canonical_wing,
                 "cosine": row.cosine,
+                "handle": row.handle,
+                "harness": row.harness,
                 "room": row.room,
                 "source_id": row.source_id,
+                "title": row.title,
             })
         })
         .collect();
@@ -930,9 +1171,13 @@ pub fn suggest_json(report: &RoomSuggestReport) -> String {
         .iter()
         .map(|row| {
             json!({
+                "canonical_wing": row.canonical_wing,
                 "cosine": row.cosine,
+                "handle": row.handle,
+                "harness": row.harness,
                 "room": row.room,
                 "source_id": row.source_id,
+                "title": row.title,
             })
         })
         .collect();
@@ -940,9 +1185,25 @@ pub fn suggest_json(report: &RoomSuggestReport) -> String {
         .emerging_clusters
         .iter()
         .map(|row| {
+            let member_details: Vec<Value> = row
+                .member_details
+                .iter()
+                .map(|member| {
+                    json!({
+                        "canonical_wing": member.canonical_wing,
+                        "handle": member.handle,
+                        "harness": member.harness,
+                        "source_id": member.source_id,
+                        "title": member.title,
+                    })
+                })
+                .collect();
             json!({
+                "mean_cosine": row.mean_cosine,
+                "member_details": member_details,
                 "members": row.members,
                 "min_cosine": row.min_cosine,
+                "size": row.members.len(),
             })
         })
         .collect();
@@ -952,19 +1213,57 @@ pub fn suggest_json(report: &RoomSuggestReport) -> String {
         "model": report.model,
         "schema_version": 1,
         "suggestions": suggestions,
+        "total_candidates": report.total_candidates,
     }))
     .unwrap_or_else(|_| "{}".to_string())
 }
 
+fn single_line_title(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_session_summary(handle: &str, harness: &str, title: &str, source_id: &str) -> String {
+    let mut parts = Vec::new();
+    if !handle.is_empty() {
+        parts.push(handle.to_string());
+    }
+    if !harness.is_empty() {
+        parts.push(format!("[{harness}]"));
+    }
+    let clean_title = single_line_title(title);
+    if !clean_title.is_empty() {
+        parts.push(format!("\"{clean_title}\""));
+    }
+    if handle != source_id {
+        parts.push(format!("({source_id})"));
+    }
+    if parts.is_empty() {
+        source_id.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 pub fn render_suggest(report: &RoomSuggestReport) -> String {
-    let mut out = format!("Room suggestions (model {})\n", report.model);
+    let mut out = if report.total_candidates > report.suggestions.len() {
+        format!(
+            "Room suggestions (model {}, showing {} of {} candidates)\n",
+            report.model,
+            report.suggestions.len(),
+            report.total_candidates
+        )
+    } else {
+        format!("Room suggestions (model {})\n", report.model)
+    };
     if report.suggestions.is_empty() {
         out.push_str("  (none)\n");
     } else {
         for row in &report.suggestions {
+            let label =
+                format_session_summary(&row.handle, &row.harness, &row.title, &row.source_id);
             out.push_str(&format!(
                 "  {} -> {} cosine={:.3}\n",
-                row.source_id, row.room, row.cosine
+                label, row.room, row.cosine
             ));
         }
     }
@@ -973,9 +1272,11 @@ pub fn render_suggest(report: &RoomSuggestReport) -> String {
         out.push_str("  (none)\n");
     } else {
         for row in &report.drift {
+            let label =
+                format_session_summary(&row.handle, &row.harness, &row.title, &row.source_id);
             out.push_str(&format!(
                 "  {} {} cosine={:.3}\n",
-                row.source_id, row.room, row.cosine
+                label, row.room, row.cosine
             ));
         }
     }
@@ -985,79 +1286,169 @@ pub fn render_suggest(report: &RoomSuggestReport) -> String {
     } else {
         for (index, cluster) in report.emerging_clusters.iter().enumerate() {
             out.push_str(&format!(
-                "  {}. {} min_cosine={:.3}\n",
+                "  {}. ({} sessions, mean_cosine={:.3}, min_cosine={:.3})\n",
                 index + 1,
-                cluster.members.join(", "),
+                cluster.members.len(),
+                cluster.mean_cosine,
                 cluster.min_cosine
             ));
+            if cluster.member_details.is_empty() {
+                for source_id in &cluster.members {
+                    out.push_str(&format!("     - {source_id}\n"));
+                }
+            } else {
+                for member in &cluster.member_details {
+                    let label = format_session_summary(
+                        &member.handle,
+                        &member.harness,
+                        &member.title,
+                        &member.source_id,
+                    );
+                    out.push_str(&format!("     - {label}\n"));
+                }
+            }
         }
     }
     out
 }
 
-fn emerging_clusters(ids: &[&str], by_id: &BTreeMap<&str, &[f32]>) -> Vec<EmergingCluster> {
-    let mut neighbors: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut link: BTreeMap<(&str, &str), f32> = BTreeMap::new();
-    for (left_index, left) in ids.iter().enumerate() {
-        for right in ids.iter().skip(left_index + 1) {
-            let score = cosine_unit(by_id[left], by_id[right]);
-            if score >= CLUSTER_MIN_COSINE {
-                neighbors.entry(left).or_default().push(right);
-                neighbors.entry(right).or_default().push(left);
-                let key = ordered_pair(left, right);
-                link.insert(key, score);
+struct RawCluster {
+    members: Vec<String>,
+    min_cosine: f32,
+    mean_cosine: f32,
+}
+
+fn emerging_clusters(
+    ids: &[&str],
+    by_id: &BTreeMap<&str, &[f32]>,
+    options: RoomSuggestOptions,
+) -> Vec<RawCluster> {
+    if options.max_clusters == 0 || options.max_cluster_size < 2 || ids.len() < 2 {
+        return Vec::new();
+    }
+    let vectors: Vec<&[f32]> = ids.iter().map(|id| by_id[id]).collect();
+    let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ids.len()];
+    let mut edges: Vec<(usize, usize, f32)> = Vec::new();
+    for left in 0..ids.len() {
+        let left_vec = vectors[left];
+        for right in (left + 1)..ids.len() {
+            let score = cosine_unit(left_vec, vectors[right]);
+            if score >= options.cluster_min_cosine {
+                edges.push((left, right, score));
+                adj[left].push((right, score));
+                adj[right].push((left, score));
             }
         }
     }
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    edges.sort_by(|left, right| {
+        right
+            .2
+            .total_cmp(&left.2)
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.1.cmp(&right.1))
+    });
+
+    let mut assigned = vec![false; ids.len()];
     let mut clusters = Vec::new();
-    for seed in ids {
-        if !seen.insert(seed) {
+    for &(u, v, _) in &edges {
+        if assigned[u] || assigned[v] {
             continue;
         }
-        let mut members = Vec::new();
-        let mut stack = vec![*seed];
-        while let Some(current) = stack.pop() {
-            members.push(current);
-            if let Some(nexts) = neighbors.get(current) {
-                for next in nexts {
-                    if seen.insert(next) {
-                        stack.push(next);
-                    }
-                }
+        assigned[u] = true;
+        assigned[v] = true;
+        let mut members = vec![u, v];
+
+        // Complete-linkage candidate pool: unassigned nodes connected to every current member.
+        let mut candidates = intersect_weighted_neighbors(&adj[u], &adj[v], &assigned);
+        while members.len() < options.max_cluster_size && !candidates.is_empty() {
+            let best_pos = candidates
+                .iter()
+                .enumerate()
+                .max_by(|(_, left), (_, right)| {
+                    left.1
+                        .total_cmp(&right.1)
+                        .then_with(|| right.0.cmp(&left.0))
+                })
+                .map(|(idx, _)| idx)
+                .expect("candidates non-empty");
+            let (chosen, _) = candidates[best_pos];
+            assigned[chosen] = true;
+            members.push(chosen);
+            if members.len() >= options.max_cluster_size {
+                break;
             }
+            candidates = intersect_weighted_neighbors(&candidates, &adj[chosen], &assigned);
         }
-        if members.len() < 2 {
-            continue;
-        }
+
         members.sort_unstable();
-        let mut min_cosine = f32::MAX;
-        for (left_index, left) in members.iter().enumerate() {
-            for right in members.iter().skip(left_index + 1) {
-                if let Some(score) = link.get(&ordered_pair(left, right)) {
-                    if *score < min_cosine {
-                        min_cosine = *score;
-                    }
-                }
-            }
-        }
-        if min_cosine == f32::MAX {
-            continue;
-        }
-        clusters.push(EmergingCluster {
-            members: members.into_iter().map(str::to_string).collect(),
+        let (min_cosine, mean_cosine) = cluster_cosine_stats(&members, &vectors);
+        clusters.push(RawCluster {
+            members: members
+                .into_iter()
+                .map(|idx| ids[idx].to_string())
+                .collect(),
             min_cosine,
+            mean_cosine,
         });
     }
-    clusters.sort_by(|left, right| left.members.cmp(&right.members));
+
+    clusters.sort_by(|left, right| {
+        right
+            .mean_cosine
+            .total_cmp(&left.mean_cosine)
+            .then_with(|| right.members.len().cmp(&left.members.len()))
+            .then_with(|| left.members.first().cmp(&right.members.first()))
+            .then_with(|| left.members.cmp(&right.members))
+    });
+    clusters.truncate(options.max_clusters);
     clusters
 }
 
-fn ordered_pair<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
-    if left <= right {
-        (left, right)
+fn intersect_weighted_neighbors(
+    left: &[(usize, f32)],
+    right: &[(usize, f32)],
+    assigned: &[bool],
+) -> Vec<(usize, f32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        match left[i].0.cmp(&right[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                let node = left[i].0;
+                if !assigned[node] {
+                    out.push((node, left[i].1 + right[j].1));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+fn cluster_cosine_stats(members: &[usize], vectors: &[&[f32]]) -> (f32, f32) {
+    let mut min_cosine = f32::MAX;
+    let mut sum = 0.0f64;
+    let mut pairs = 0usize;
+    for (offset, &left) in members.iter().enumerate() {
+        for &right in members.iter().skip(offset + 1) {
+            let score = cosine_unit(vectors[left], vectors[right]);
+            if score < min_cosine {
+                min_cosine = score;
+            }
+            sum += f64::from(score);
+            pairs += 1;
+        }
+    }
+    if pairs == 0 {
+        (0.0, 0.0)
     } else {
-        (right, left)
+        (min_cosine, (sum / pairs as f64) as f32)
     }
 }
 

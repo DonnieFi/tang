@@ -22,9 +22,11 @@ use tang::discovery::{recall_index_sorted, SortMode};
 use tang::embed::{
     cosine_shortlist_unit, decode_f32_le, document_embed_text, embed_fingerprint, encode_f32_le,
     has_current_embeddings, hybrid_recall, hybrid_recall_with_query_vector,
-    parse_loopback_endpoint, query_embed_text, reciprocal_rank_fusion, resolve_display_title,
-    suggest_rooms, validate_embedding, FusionParams, OllamaEmbedder, TextEmbedder, COSINE_FLOOR,
-    DEFAULT_EMBED_MODEL, FTS_CANDIDATE_BUDGET, RRF_K, VEC_CANDIDATE_BUDGET,
+    parse_loopback_endpoint, query_embed_text, reciprocal_rank_fusion, render_suggest,
+    resolve_display_title, suggest_rooms, suggest_rooms_with_options, validate_embedding,
+    FusionParams, OllamaEmbedder, RoomSuggestOptions, TextEmbedder, CLUSTER_MIN_COSINE,
+    COSINE_FLOOR, DEFAULT_EMBED_MODEL, DRIFT_MAX_COSINE, FTS_CANDIDATE_BUDGET, RRF_K,
+    SUGGEST_MIN_COSINE, VEC_CANDIDATE_BUDGET,
 };
 use tang::error::TangError;
 use tang::index_store::{compute_capsule_fingerprint, open_project_database, sync_session_fts};
@@ -905,10 +907,19 @@ fn suggest_is_read_only_and_json_shape_is_stable() {
     for key in ["suggestions", "drift", "emerging_clusters"] {
         assert!(parsed.get(key).unwrap().is_array(), "{key}");
     }
+    assert_eq!(parsed["total_candidates"], report.total_candidates);
     let suggestion = &parsed["suggestions"][0];
     assert!(suggestion.get("source_id").unwrap().is_string());
+    assert!(suggestion.get("handle").unwrap().is_string());
+    assert!(suggestion.get("harness").unwrap().is_string());
+    assert!(suggestion.get("title").unwrap().is_string());
+    assert!(suggestion.get("canonical_wing").unwrap().is_string());
     assert!(suggestion.get("room").unwrap().is_string());
     assert!(suggestion.get("cosine").unwrap().is_number());
+    let drift_row = &parsed["drift"][0];
+    assert_eq!(drift_row["source_id"], "s:drift");
+    assert_eq!(drift_row["harness"], "codex");
+    assert_eq!(drift_row["title"], "misfit");
     let cluster = parsed["emerging_clusters"]
         .as_array()
         .unwrap()
@@ -916,6 +927,444 @@ fn suggest_is_read_only_and_json_shape_is_stable() {
         .find(|cluster| cluster["members"].as_array().unwrap().len() == 2)
         .unwrap();
     assert!(cluster["min_cosine"].is_number());
+    assert!(cluster["mean_cosine"].is_number());
+    assert_eq!(cluster["size"], 2);
+    let details = cluster["member_details"].as_array().unwrap();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0]["source_id"], "s:c1");
+    assert_eq!(details[0]["harness"], "codex");
+    assert_eq!(details[0]["title"], "cluster");
+    let after = Connection::open(&db_path).unwrap();
+    assert_eq!(snapshot_counts(&after), before);
+}
+
+#[test]
+fn suggest_complete_linkage_prevents_transitive_chaining_and_caps_clusters() {
+    let scratch = Scratch::new("suggest-antichain");
+    let db_path = scratch.path().join("index.db");
+    let conn = open_project_database(&db_path).unwrap();
+    let now = "2026-01-01T00:00:00Z";
+
+    // Four unit vectors in R^4 with exact pairwise cosines:
+    //   cos(A, B) = 0.86, cos(B, C) = 0.86, cos(C, D) = 0.86
+    //   cos(A, C) = 0.65, cos(B, D) = 0.65, cos(A, D) = 0.40
+    // Single-link at 0.85 would collapse A-B-C-D into one runaway cluster.
+    let chain = [
+        ("chain:a", "Chain A", [1.0f32, 0.0, 0.0, 0.0]),
+        ("chain:b", "Chain B", [0.86, 0.510294, 0.0, 0.0]),
+        ("chain:c", "Chain C", [0.65, 0.589856, 0.479135, 0.0]),
+        ("chain:d", "Chain D", [0.40, 0.599654, 0.514032, 0.464958]),
+    ];
+    let dot =
+        |u: &[f32; 4], v: &[f32; 4]| -> f32 { u.iter().zip(v.iter()).map(|(a, b)| a * b).sum() };
+    assert!((dot(&chain[0].2, &chain[1].2) - 0.86).abs() < 1e-4);
+    assert!((dot(&chain[1].2, &chain[2].2) - 0.86).abs() < 1e-4);
+    assert!((dot(&chain[2].2, &chain[3].2) - 0.86).abs() < 1e-4);
+    assert!((dot(&chain[0].2, &chain[3].2) - 0.40).abs() < 1e-4);
+
+    for (source_id, title, vector) in chain {
+        let fp = insert_simple(&conn, source_id, title, title, None);
+        conn.execute(
+            "INSERT INTO capsule_embeddings(source_id, model, dims, capsule_fingerprint, vec, updated_at)
+             VALUES (?1, 'unit-test', 4, ?2, ?3, ?4)",
+            params![source_id, fp, encode_f32_le(&vector).unwrap(), now],
+        )
+        .unwrap();
+    }
+
+    let report = suggest_rooms(&conn, "unit-test").unwrap();
+    assert!(
+        !report.emerging_clusters.is_empty(),
+        "expected tight sub-clusters from adjacent 0.86 pairs"
+    );
+    for cluster in &report.emerging_clusters {
+        assert!(
+            !(cluster.members.contains(&"chain:a".to_string())
+                && cluster.members.contains(&"chain:d".to_string())),
+            "A and D (cos=0.40) must NEVER be chained into the same cluster: {:?}",
+            cluster.members
+        );
+        assert!(
+            cluster.members.len() < 4,
+            "chain A-B-C-D must not collapse into a 4-member cluster: {:?}",
+            cluster.members
+        );
+        assert!(
+            cluster.min_cosine >= CLUSTER_MIN_COSINE - 1e-4,
+            "complete-linkage min_cosine must be >= {CLUSTER_MIN_COSINE}, got {}",
+            cluster.min_cosine
+        );
+    }
+    assert_eq!(report.emerging_clusters.len(), 2);
+    let mut member_sets: Vec<Vec<String>> = report
+        .emerging_clusters
+        .iter()
+        .map(|cluster| cluster.members.clone())
+        .collect();
+    member_sets.sort();
+    assert_eq!(
+        member_sets,
+        vec![
+            vec!["chain:a".to_string(), "chain:b".to_string()],
+            vec!["chain:c".to_string(), "chain:d".to_string()],
+        ]
+    );
+
+    // Verify max_cluster_size cap and cluster ranking (mean_cosine DESC, size DESC, first_source_id ASC).
+    // Add 6 identical vectors on an orthogonal axis (in R^5 -> let's use a separate DB to keep 4D clean).
+    let scratch2 = Scratch::new("suggest-cluster-caps");
+    let db2_path = scratch2.path().join("index.db");
+    let conn2 = open_project_database(&db2_path).unwrap();
+    for idx in 0..6 {
+        let source_id = format!("tight:{idx:02}");
+        let fp = insert_simple(&conn2, &source_id, "Tight", "Tight", None);
+        conn2
+            .execute(
+                "INSERT INTO capsule_embeddings(source_id, model, dims, capsule_fingerprint, vec, updated_at)
+                 VALUES (?1, 'unit-test', 4, ?2, ?3, ?4)",
+                params![source_id, fp, encode_f32_le(&[1.0, 0.0, 0.0, 0.0]).unwrap(), now],
+            )
+            .unwrap();
+    }
+    // Add a slightly looser pair (cos=0.90) on an orthogonal plane.
+    for (source_id, vec) in [
+        ("mid:01", [0.0f32, 0.0, 1.0, 0.0]),
+        ("mid:02", [0.0f32, 0.0, 0.90, 0.43589]),
+    ] {
+        let fp = insert_simple(&conn2, source_id, "Mid", "Mid", None);
+        conn2
+            .execute(
+                "INSERT INTO capsule_embeddings(source_id, model, dims, capsule_fingerprint, vec, updated_at)
+                 VALUES (?1, 'unit-test', 4, ?2, ?3, ?4)",
+                params![source_id, fp, encode_f32_le(&vec).unwrap(), now],
+            )
+            .unwrap();
+    }
+    let opts = RoomSuggestOptions {
+        max_cluster_size: 4,
+        max_clusters: 2,
+        ..RoomSuggestOptions::default()
+    };
+    let bounded = suggest_rooms_with_options(&conn2, "unit-test", opts).unwrap();
+    assert_eq!(bounded.emerging_clusters.len(), 2);
+    // Both tight sub-clusters have mean_cosine=1.0 > mid's 0.90; size 4 ranks before size 2.
+    assert_eq!(bounded.emerging_clusters[0].members.len(), 4);
+    assert_eq!(bounded.emerging_clusters[1].members.len(), 2);
+    assert!(bounded.emerging_clusters[0].mean_cosine > 0.99);
+}
+
+#[test]
+fn suggest_cli_flags_bounds_and_hydrated_output() {
+    let scratch = Scratch::new("suggest-cli-scale");
+    let db_path = scratch.path().join("index.db");
+    let mut conn = open_project_database(&db_path).unwrap();
+    let now = "2026-01-01T00:00:00Z";
+    conn.execute(
+        "INSERT INTO rooms(name, description, created_at, updated_at) VALUES ('alpha', 'Alpha room', ?1, ?1)",
+        params![now],
+    )
+    .unwrap();
+
+    // Helper to insert a session with custom handle, adapter, title, wing, and unit vector.
+    let insert_rich = |conn: &Connection,
+                       source_id: &str,
+                       handle: &str,
+                       adapter: &str,
+                       title: &str,
+                       wing: &str,
+                       room: Option<&str>,
+                       vec: [f32; 4]| {
+        let content = serde_json::json!({
+            "schema_version": 1,
+            "excerpts": [{ "role": "user", "text": title }],
+        })
+        .to_string();
+        let fp = compute_capsule_fingerprint(&content, title);
+        conn.execute(
+            "INSERT INTO sessions(
+                source_id, project_key, adapter, source_namespace, native_id, locator,
+                fingerprint_algorithm, fingerprint_value, project_hint, started_at,
+                updated_at, health, indexed_at, native_available, session_handle, title,
+                canonical_wing
+             ) VALUES (?1, 'git:sha256:rich', ?2, 'rich', ?1, ?1, 'sha256', ?3, ?4, ?5, ?5, 'complete', ?5, 1, ?6, ?7, ?4)",
+            params![source_id, adapter, fp, wing, now, handle, title],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO capsules(
+                source_id, project_key, schema_version, content_json, search_text,
+                capsule_fingerprint, byte_count, updated_at
+             ) VALUES (?1, 'git:sha256:rich', 1, ?2, ?3, ?4, ?5, ?6)",
+            params![source_id, content, title, fp, content.len() as i64, now],
+        )
+        .unwrap();
+        if let Some(r) = room {
+            conn.execute(
+                "INSERT INTO room_members(room_name, source_id, added_at) VALUES (?1, ?2, ?3)",
+                params![r, source_id, now],
+            )
+            .unwrap();
+        }
+        let embed_fp = embed_fingerprint(&fp, &document_embed_text(title, title));
+        conn.execute(
+            "INSERT INTO capsule_embeddings(source_id, model, dims, capsule_fingerprint, vec, updated_at)
+             VALUES (?1, 'unit-test', 4, ?2, ?3, ?4)",
+            params![source_id, embed_fp, encode_f32_le(&vec).unwrap(), now],
+        )
+        .unwrap();
+    };
+
+    // Room alpha centroid sits at [1, 0, 0, 0].
+    insert_rich(
+        &conn,
+        "codex:rich:m1",
+        "C1",
+        "codex",
+        "Alpha core 1",
+        "wing/alpha",
+        Some("alpha"),
+        [1.0, 0.0, 0.0, 0.0],
+    );
+    insert_rich(
+        &conn,
+        "claude:rich:m2",
+        "L2",
+        "claude",
+        "Alpha core 2",
+        "wing/alpha",
+        Some("alpha"),
+        [1.0, 0.0, 0.0, 0.0],
+    );
+
+    // 12 candidates with cosine >= 0.72 (0.98 down to 0.76) plus 2 candidates below 0.72 (0.68, 0.64).
+    let candidate_cosines: [f32; 14] = [
+        0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82, 0.80, 0.78, 0.76, 0.68, 0.64,
+    ];
+    for (idx, &cos) in candidate_cosines.iter().enumerate() {
+        let sin = (1.0 - cos * cos).sqrt();
+        let adapter = if idx % 2 == 0 { "claude" } else { "codex" };
+        let source_id = format!("{adapter}:rich:cand{:02}", idx + 1);
+        let handle = format!("H{:02}", idx + 1);
+        let title = format!("Candidate topic {:02}", idx + 1);
+        insert_rich(
+            &conn,
+            &source_id,
+            &handle,
+            adapter,
+            &title,
+            "wing/beta",
+            None,
+            [cos, sin, 0.0, 0.0],
+        );
+    }
+
+    // Override the top candidate's title to confirm custom titles hydrate cleanly.
+    set_title(
+        &mut conn,
+        "git:sha256:rich",
+        "claude:rich:cand01",
+        "Custom Top Title",
+    )
+    .unwrap();
+    // Refresh the stored embedding fingerprint to match the new display title.
+    let cand01_capsule_fp: String = conn
+        .query_row(
+            "SELECT capsule_fingerprint FROM capsules WHERE source_id = 'claude:rich:cand01'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let updated_embed_fp = embed_fingerprint(
+        &cand01_capsule_fp,
+        &document_embed_text("Custom Top Title", "Candidate topic 01"),
+    );
+    conn.execute(
+        "UPDATE capsule_embeddings SET capsule_fingerprint = ?1 WHERE source_id = 'claude:rich:cand01'",
+        params![updated_embed_fp],
+    )
+    .unwrap();
+
+    // Add two orthogonal unassigned clusters to test --max-clusters.
+    insert_rich(
+        &conn,
+        "opencode:rich:k1a",
+        "O1",
+        "opencode",
+        "Cluster One A",
+        "wing/gamma",
+        None,
+        [0.0, 0.0, 1.0, 0.0],
+    );
+    insert_rich(
+        &conn,
+        "opencode:rich:k1b",
+        "O2",
+        "opencode",
+        "Cluster One B",
+        "wing/gamma",
+        None,
+        [0.0, 0.0, 1.0, 0.0],
+    );
+    insert_rich(
+        &conn,
+        "codex:rich:k2a",
+        "C9",
+        "codex",
+        "Cluster Two A",
+        "wing/delta",
+        None,
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    insert_rich(
+        &conn,
+        "claude:rich:k2b",
+        "L9",
+        "claude",
+        "Cluster Two B",
+        "wing/delta",
+        None,
+        [0.0, 0.0, 0.0, 1.0],
+    );
+
+    let before = snapshot_counts(&conn);
+    let changes = conn.total_changes();
+
+    // Default options: min_cosine=0.72, limit_per_room=10 -> 12 matched, 10 returned.
+    assert!((SUGGEST_MIN_COSINE - 0.72).abs() < 1e-6);
+    assert!((DRIFT_MAX_COSINE - 0.45).abs() < 1e-6);
+    assert!((CLUSTER_MIN_COSINE - 0.85).abs() < 1e-6);
+    let default_report = suggest_rooms(&conn, "unit-test").unwrap();
+    assert_eq!(default_report.total_candidates, 12);
+    assert_eq!(default_report.suggestions.len(), 10);
+    assert_eq!(default_report.suggestions[0].handle, "H01");
+    assert_eq!(default_report.suggestions[0].harness, "claude");
+    assert_eq!(default_report.suggestions[0].title, "Custom Top Title");
+    assert_eq!(default_report.suggestions[0].canonical_wing, "wing/beta");
+    assert!(default_report
+        .suggestions
+        .iter()
+        .all(|row| row.cosine >= SUGGEST_MIN_COSINE));
+    assert_eq!(conn.total_changes(), changes);
+    assert_eq!(snapshot_counts(&conn), before);
+    let rendered = render_suggest(&default_report);
+    assert!(
+        rendered.contains("showing 10 of 12 candidates"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("H01 [claude] \"Custom Top Title\" (claude:rich:cand01)"),
+        "{rendered}"
+    );
+    drop(conn);
+
+    // CLI JSON run with --limit 3 --min-cosine 0.60 --max-clusters 1.
+    let mut stdout = Vec::new();
+    run_with(
+        &[
+            "room".into(),
+            "--suggest".into(),
+            "--database".into(),
+            db_path.display().to_string(),
+            "--embed-model".into(),
+            "unit-test".into(),
+            "--limit".into(),
+            "3".into(),
+            "--min-cosine".into(),
+            "0.60".into(),
+            "--max-clusters".into(),
+            "1".into(),
+            "--json".into(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["total_candidates"], 14);
+    assert_eq!(parsed["suggestions"].as_array().unwrap().len(), 3);
+    assert_eq!(parsed["suggestions"][0]["handle"], "H01");
+    assert_eq!(parsed["suggestions"][0]["harness"], "claude");
+    assert_eq!(parsed["suggestions"][0]["title"], "Custom Top Title");
+    assert_eq!(parsed["suggestions"][0]["canonical_wing"], "wing/beta");
+    assert_eq!(parsed["emerging_clusters"].as_array().unwrap().len(), 1);
+    let first_cluster = &parsed["emerging_clusters"][0];
+    assert!(first_cluster["member_details"].as_array().unwrap().len() >= 2);
+    assert!(first_cluster["member_details"][0]["handle"].is_string());
+    assert!(first_cluster["member_details"][0]["harness"].is_string());
+    assert!(first_cluster["member_details"][0]["title"].is_string());
+
+    // CLI text run with --limit 3 --min-cosine 0.60 --max-clusters 1.
+    let mut text_out = Vec::new();
+    run_with(
+        &[
+            "room".into(),
+            "--suggest".into(),
+            "--database".into(),
+            db_path.display().to_string(),
+            "--embed-model".into(),
+            "unit-test".into(),
+            "--limit".into(),
+            "3".into(),
+            "--min-cosine".into(),
+            "0.60".into(),
+            "--max-clusters".into(),
+            "1".into(),
+        ],
+        &mut text_out,
+    )
+    .unwrap();
+    let text = String::from_utf8(text_out).unwrap();
+    assert!(text.contains("showing 3 of 14 candidates"), "{text}");
+    assert!(text.contains("H01 [claude] \"Custom Top Title\""), "{text}");
+    assert!(
+        text.contains("H02 [codex] \"Candidate topic 02\""),
+        "{text}"
+    );
+    assert!(text.contains("mean_cosine="), "{text}");
+
+    // --max-clusters 0 suppresses all emerging clusters.
+    let mut zero_out = Vec::new();
+    run_with(
+        &[
+            "room".into(),
+            "--suggest".into(),
+            "--database".into(),
+            db_path.display().to_string(),
+            "--embed-model".into(),
+            "unit-test".into(),
+            "--max-clusters".into(),
+            "0".into(),
+            "--json".into(),
+        ],
+        &mut zero_out,
+    )
+    .unwrap();
+    let zero_parsed: Value = serde_json::from_slice(&zero_out).unwrap();
+    assert!(zero_parsed["emerging_clusters"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Reject out-of-range flag values and suggest-only flags on other room subcommands.
+    for bad_args in [
+        vec!["room", "--suggest", "--limit", "0"],
+        vec!["room", "--suggest", "--limit", "101"],
+        vec!["room", "--suggest", "--min-cosine", "-0.1"],
+        vec!["room", "--suggest", "--min-cosine", "1.1"],
+        vec!["room", "--suggest", "--max-clusters", "51"],
+        vec!["room", "list", "--limit", "5"],
+        vec!["room", "list", "--min-cosine", "0.7"],
+        vec!["room", "list", "--max-clusters", "2"],
+    ] {
+        let mut sink = Vec::new();
+        let args: Vec<String> = bad_args.into_iter().map(String::from).collect();
+        assert!(
+            run_with(&args, &mut sink).is_err(),
+            "expected error for args {args:?}"
+        );
+    }
+
+    // Strict read-only invariant preserved across all CLI invocations.
     let after = Connection::open(&db_path).unwrap();
     assert_eq!(snapshot_counts(&after), before);
 }
@@ -1101,10 +1550,15 @@ fn cli_embed_skips_current_vectors_and_help_mentions_flags() {
     assert!(help.contains("--embed"));
     assert!(help.contains("--hybrid"));
     assert!(help.contains("--suggest"));
+    assert!(help.contains("--min-cosine"));
+    assert!(help.contains("--max-clusters"));
     let mut stdout = Vec::new();
     run_with(&["room".into(), "--help".into()], &mut stdout).unwrap();
     let help = String::from_utf8(stdout).unwrap();
     assert!(help.contains("--suggest"));
+    assert!(help.contains("--limit"));
+    assert!(help.contains("--min-cosine"));
+    assert!(help.contains("--max-clusters"));
     assert!(help.contains("read-only"));
 }
 
