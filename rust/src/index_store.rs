@@ -796,20 +796,49 @@ where
     }
 }
 
+fn drop_triggers_referencing(connection: &Connection, table_name: &str) -> Result<()> {
+    let pattern = format!("%{table_name}%");
+    let mut stmt = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE ?1")
+        .map_err(storage)?;
+    let triggers = stmt
+        .query_map([&pattern], |row| row.get::<_, String>(0))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+    for name in triggers {
+        let escaped = name.replace('"', "\"\"");
+        let sql = format!("DROP TRIGGER IF EXISTS \"{escaped}\"");
+        connection.execute(&sql, []).map_err(storage)?;
+    }
+    Ok(())
+}
+
 /// Ensure `capsules_fts` exists with the multi-column v2 schema.
-/// If a legacy 3-column `capsules_fts` table is detected, performs an idempotent
-/// transactional shadow rebuild (`capsules_fts_v2` -> backfill -> drop -> rename)
-/// and bumps `user_version` to 10.
+/// - When `capsules_fts` is missing on an existing DB with `capsules` rows,
+///   creates and backfills `capsules_fts` inside a single savepoint.
+/// - When a legacy 3-column `capsules_fts` table is detected, performs an
+///   idempotent transactional shadow rebuild (`capsules_fts_v2` -> backfill ->
+///   drop conflicting triggers -> drop -> rename) and bumps `user_version` to 10.
 pub(crate) fn ensure_capsules_fts(connection: &Connection) -> Result<()> {
     match capsules_fts_schema(connection)? {
         CapsulesFtsSchema::MultiColumn => Ok(()),
-        CapsulesFtsSchema::Missing => create_capsules_fts_table(connection, "capsules_fts"),
+        CapsulesFtsSchema::Missing => {
+            with_savepoint(connection, "capsules_fts_create_backfill", |conn| {
+                create_capsules_fts_table(conn, "capsules_fts")?;
+                backfill_fts_table(conn, "capsules_fts")
+            })?;
+            bump_user_version(connection, INDEX_SCHEMA_VERSION)?;
+            Ok(())
+        }
         CapsulesFtsSchema::Legacy => {
             with_savepoint(connection, "capsules_fts_shadow_rebuild", |conn| {
                 conn.execute_batch("DROP TABLE IF EXISTS capsules_fts_v2;")
                     .map_err(storage)?;
                 create_capsules_fts_table(conn, "capsules_fts_v2")?;
                 backfill_fts_table(conn, "capsules_fts_v2")?;
+                drop_triggers_referencing(conn, "capsules_fts")?;
                 conn.execute_batch(
                     "DROP TABLE capsules_fts;
                      ALTER TABLE capsules_fts_v2 RENAME TO capsules_fts;",
@@ -849,7 +878,8 @@ fn assemble_fts_facets(
     let mut seen_project: HashSet<String> = HashSet::new();
 
     let mut push_project = |value: &str| {
-        let trimmed = value.trim();
+        let redacted = redact(value, ContentKind::VisibleText);
+        let trimmed = redacted.trim();
         if trimmed.is_empty() {
             return;
         }
@@ -1281,6 +1311,38 @@ fn ensure_session_tags(connection: &Connection) -> Result<()> {
         .map_err(storage)
 }
 
+/// Mirror a label add/remove mutation into `index.db`'s `session_labels`
+/// table and refresh that session's multi-column `capsules_fts` row.
+pub fn sync_session_label(
+    database_path: &Path,
+    source_id: &str,
+    label: &str,
+    add: bool,
+    created_at: &str,
+) -> Result<()> {
+    let mut database = open_project_database(database_path)?;
+    let tx = database
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    if add {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_labels(source_id, label, created_at)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![source_id, label, created_at],
+        )
+        .map_err(storage)?;
+    } else {
+        tx.execute(
+            "DELETE FROM session_labels WHERE source_id = ?1 AND label = ?2",
+            rusqlite::params![source_id, label],
+        )
+        .map_err(storage)?;
+    }
+    sync_session_fts(&tx, source_id)?;
+    tx.commit().map_err(storage)?;
+    Ok(())
+}
+
 fn ensure_session_labels(connection: &Connection) -> Result<()> {
     connection
         .execute_batch(
@@ -1318,15 +1380,15 @@ fn ensure_tang21_tables(connection: &Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS room_members_source
                 ON room_members(source_id, room_name);
             CREATE TABLE IF NOT EXISTS wiki_refs (
-                wiki_path TEXT NOT NULL,
                 source_id TEXT NOT NULL,
-                recorded_fingerprint TEXT NOT NULL DEFAULT '',
+                wiki_path TEXT NOT NULL,
+                compiled_fingerprint TEXT NOT NULL,
+                compiled_at TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'compiled',
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY(wiki_path, source_id)
+                PRIMARY KEY (source_id, wiki_path)
             );
-            CREATE INDEX IF NOT EXISTS wiki_refs_source
-                ON wiki_refs(source_id, wiki_path);
+            CREATE INDEX IF NOT EXISTS wiki_refs_path
+                ON wiki_refs(wiki_path, source_id);
             CREATE TABLE IF NOT EXISTS capsule_embeddings (
                 source_id TEXT NOT NULL,
                 model TEXT NOT NULL,

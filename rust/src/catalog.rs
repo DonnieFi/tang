@@ -9,7 +9,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+/// Weighted BM25 expression for the 6-column `catalog_fts` table:
+/// (source_id=0.0, project_key=0.0, title=5.0, labels=3.0, project=2.0, search_text=1.0).
+const CATALOG_FTS_BM25_EXPR: &str = "bm25(catalog_fts, 0.0, 0.0, 5.0, 3.0, 2.0, 1.0)";
+const CATALOG_FTS_V2_COLUMNS: [&str; 6] = [
+    "source_id",
+    "project_key",
+    "title",
+    "labels",
+    "project",
+    "search_text",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogFtsSchema {
+    Missing,
+    Legacy,
+    MultiColumn,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncResult {
@@ -295,23 +313,44 @@ pub fn recall(catalog: &Connection, query: &RecallQuery<'_>) -> Result<Vec<Recal
         filters.join(" AND ")
     };
     let sql = if let Some(text) = text {
-        params.insert(0, Bound::Text(crate::discovery::normalize_fts_query(text)));
-        let order_by = match sort {
-            crate::discovery::SortMode::Relevance => {
-                "bm25(catalog_fts) ASC, s.updated_at DESC, s.source_id ASC"
+        let schema = catalog_fts_schema(catalog)?;
+        match schema {
+            CatalogFtsSchema::MultiColumn | CatalogFtsSchema::Legacy => {
+                params.insert(0, Bound::Text(crate::discovery::normalize_fts_query(text)));
+                let (snippet_col, score_expr) = match schema {
+                    CatalogFtsSchema::MultiColumn => (5, CATALOG_FTS_BM25_EXPR),
+                    CatalogFtsSchema::Legacy | CatalogFtsSchema::Missing => {
+                        (2, "bm25(catalog_fts)")
+                    }
+                };
+                let order_by = match sort {
+                    crate::discovery::SortMode::Relevance => {
+                        format!("{score_expr} ASC, s.updated_at DESC, s.source_id ASC")
+                    }
+                    crate::discovery::SortMode::Recent => {
+                        format!("s.updated_at DESC, {score_expr} ASC, s.source_id ASC")
+                    }
+                };
+                format!(
+                    "SELECT {columns}, snippet(catalog_fts, {snippet_col}, '[', ']', ' … ', 18) AS snippet
+                     FROM catalog_fts
+                     JOIN catalog_sessions AS s ON s.source_id = catalog_fts.source_id
+                     WHERE catalog_fts MATCH ? AND {where_sql}
+                     ORDER BY {order_by}
+                     LIMIT ?"
+                )
             }
-            crate::discovery::SortMode::Recent => {
-                "s.updated_at DESC, bm25(catalog_fts) ASC, s.source_id ASC"
+            CatalogFtsSchema::Missing => {
+                params.insert(0, Bound::Text(text.to_string()));
+                format!(
+                    "SELECT {columns}, NULL AS snippet
+                     FROM catalog_sessions AS s
+                     WHERE s.search_text LIKE '%' || ? || '%' AND {where_sql}
+                     ORDER BY s.updated_at DESC, s.source_id ASC
+                     LIMIT ?"
+                )
             }
-        };
-        format!(
-            "SELECT {columns}, snippet(catalog_fts, 2, '[', ']', ' … ', 18) AS snippet
-             FROM catalog_fts
-             JOIN catalog_sessions AS s ON s.source_id = catalog_fts.source_id
-             WHERE catalog_fts MATCH ? AND {where_sql}
-             ORDER BY {order_by}
-             LIMIT ?"
-        )
+        }
     } else {
         format!(
             "SELECT {columns}, NULL AS snippet
@@ -644,12 +683,73 @@ fn valid_handle(handle: &str) -> bool {
         && rest.chars().all(|character| character.is_ascii_digit())
 }
 
-fn reindex(catalog: &Connection, source_id: &str) -> Result<()> {
-    let (project_key, body, summary): (String, String, String) = catalog
+pub(crate) fn session_index_target(
+    catalog: &Connection,
+    handle: &str,
+) -> Result<Option<(String, String)>> {
+    catalog
         .query_row(
-            "SELECT project_key, body_text, summary FROM catalog_sessions WHERE source_id = ?1",
+            "SELECT source_id, database_path FROM catalog_sessions WHERE catalog_handle = ?1",
+            [handle],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(storage)
+}
+
+fn catalog_fts_fields(
+    title: Option<&str>,
+    labels: &[String],
+    project_display: &str,
+    body: &str,
+    summary: &str,
+    fallback_search_text: &str,
+) -> (String, String, String, String) {
+    let title_text = title
+        .map(|value| redact(value, ContentKind::Title))
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    let labels_text = labels
+        .iter()
+        .map(|label| label.trim())
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let project_text = redact(project_display, ContentKind::VisibleText)
+        .trim()
+        .to_string();
+    let search_text = if !body.trim().is_empty() {
+        body.to_string()
+    } else if !summary.trim().is_empty() {
+        summary.to_string()
+    } else {
+        fallback_search_text.to_string()
+    };
+    (title_text, labels_text, project_text, search_text)
+}
+
+fn reindex(catalog: &Connection, source_id: &str) -> Result<()> {
+    ensure_catalog_fts(catalog)?;
+    let (project_key, project_display, title, body, summary): (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+    ) = catalog
+        .query_row(
+            "SELECT project_key, project_display, title, body_text, summary
+             FROM catalog_sessions WHERE source_id = ?1",
             [source_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .map_err(storage)?;
     let mut statement = catalog
@@ -668,13 +768,29 @@ fn reindex(catalog: &Connection, source_id: &str) -> Result<()> {
             rusqlite::params![document, source_id],
         )
         .map_err(storage)?;
+    let (fts_title, fts_labels, fts_project, fts_body) = catalog_fts_fields(
+        title.as_deref(),
+        &labels,
+        &project_display,
+        &body,
+        &summary,
+        &document,
+    );
     catalog
         .execute("DELETE FROM catalog_fts WHERE source_id = ?1", [source_id])
         .map_err(storage)?;
     catalog
         .execute(
-            "INSERT INTO catalog_fts(source_id, project_key, search_text) VALUES (?1, ?2, ?3)",
-            rusqlite::params![source_id, project_key, document],
+            "INSERT INTO catalog_fts(source_id, project_key, title, labels, project, search_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                source_id,
+                project_key,
+                fts_title,
+                fts_labels,
+                fts_project,
+                fts_body,
+            ],
         )
         .map_err(storage)?;
     Ok(())
@@ -931,8 +1047,214 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", current)
             .map_err(storage)?;
     }
+    ensure_catalog_fts(&tx)?;
+    if current < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(storage)?;
+    }
     tx.commit().map_err(storage)?;
     Ok(())
+}
+
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    let found: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    Ok(found.is_some())
+}
+
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut statement = connection.prepare(&sql).map_err(storage)?;
+    let cols = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    Ok(cols)
+}
+
+fn catalog_fts_schema(connection: &Connection) -> Result<CatalogFtsSchema> {
+    if !table_exists(connection, "catalog_fts")? {
+        return Ok(CatalogFtsSchema::Missing);
+    }
+    let cols = table_columns(connection, "catalog_fts")?;
+    if cols.len() == CATALOG_FTS_V2_COLUMNS.len()
+        && cols
+            .iter()
+            .zip(CATALOG_FTS_V2_COLUMNS.iter())
+            .all(|(actual, expected)| actual == expected)
+    {
+        Ok(CatalogFtsSchema::MultiColumn)
+    } else {
+        Ok(CatalogFtsSchema::Legacy)
+    }
+}
+
+fn create_catalog_fts_table(connection: &Connection, table_name: &str) -> Result<()> {
+    let sql = format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS {table_name} USING fts5(
+            source_id UNINDEXED,
+            project_key UNINDEXED,
+            title,
+            labels,
+            project,
+            search_text,
+            tokenize = 'porter unicode61'
+        );"
+    );
+    connection.execute_batch(&sql).map_err(storage)
+}
+
+fn with_savepoint<F>(connection: &Connection, name: &str, body: F) -> Result<()>
+where
+    F: FnOnce(&Connection) -> Result<()>,
+{
+    connection
+        .execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(storage)?;
+    match body(connection) {
+        Ok(()) => {
+            connection
+                .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(storage)?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = connection.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(error)
+        }
+    }
+}
+
+fn drop_triggers_referencing(connection: &Connection, table_name: &str) -> Result<()> {
+    let pattern = format!("%{table_name}%");
+    let mut stmt = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE ?1")
+        .map_err(storage)?;
+    let triggers = stmt
+        .query_map([&pattern], |row| row.get::<_, String>(0))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+    for name in triggers {
+        let escaped = name.replace('"', "\"\"");
+        let sql = format!("DROP TRIGGER IF EXISTS \"{escaped}\"");
+        connection.execute(&sql, []).map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn backfill_catalog_fts(connection: &Connection, target_table: &str) -> Result<()> {
+    if !table_exists(connection, "catalog_sessions")? {
+        return Ok(());
+    }
+    let mut labels_by_id: HashMap<String, Vec<String>> = HashMap::new();
+    if table_exists(connection, "catalog_labels")? {
+        let mut stmt = connection
+            .prepare("SELECT source_id, label FROM catalog_labels ORDER BY source_id, label")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage)?;
+        for row in rows {
+            let (source_id, label) = row.map_err(storage)?;
+            labels_by_id.entry(source_id).or_default().push(label);
+        }
+    }
+
+    let mut stmt = connection
+        .prepare(
+            "SELECT source_id, project_key, project_display, title,
+                    COALESCE(body_text, ''), COALESCE(summary, ''), COALESCE(search_text, '')
+             FROM catalog_sessions",
+        )
+        .map_err(storage)?;
+    let sessions = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+
+    let insert_sql = format!(
+        "INSERT INTO {target_table}(source_id, project_key, title, labels, project, search_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+    );
+    let mut insert_stmt = connection.prepare(&insert_sql).map_err(storage)?;
+    let empty: Vec<String> = Vec::new();
+    for (source_id, project_key, project_display, title, body, summary, fallback_search) in sessions
+    {
+        let labels = labels_by_id.get(&source_id).unwrap_or(&empty);
+        let (fts_title, fts_labels, fts_project, fts_body) = catalog_fts_fields(
+            title.as_deref(),
+            labels,
+            &project_display,
+            &body,
+            &summary,
+            &fallback_search,
+        );
+        insert_stmt
+            .execute(rusqlite::params![
+                source_id,
+                project_key,
+                fts_title,
+                fts_labels,
+                fts_project,
+                fts_body,
+            ])
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Upgrade `catalog_fts` via an idempotent transactional shadow rebuild to the
+/// 6-column weighted schema, or create and backfill it if missing.
+fn ensure_catalog_fts(connection: &Connection) -> Result<()> {
+    match catalog_fts_schema(connection)? {
+        CatalogFtsSchema::MultiColumn => Ok(()),
+        CatalogFtsSchema::Missing => {
+            with_savepoint(connection, "catalog_fts_create_backfill", |conn| {
+                create_catalog_fts_table(conn, "catalog_fts")?;
+                backfill_catalog_fts(conn, "catalog_fts")
+            })
+        }
+        CatalogFtsSchema::Legacy => {
+            with_savepoint(connection, "catalog_fts_shadow_rebuild", |conn| {
+                conn.execute_batch("DROP TABLE IF EXISTS catalog_fts_v2;")
+                    .map_err(storage)?;
+                create_catalog_fts_table(conn, "catalog_fts_v2")?;
+                backfill_catalog_fts(conn, "catalog_fts_v2")?;
+                drop_triggers_referencing(conn, "catalog_fts")?;
+                conn.execute_batch(
+                    "DROP TABLE catalog_fts;
+                     ALTER TABLE catalog_fts_v2 RENAME TO catalog_fts;",
+                )
+                .map_err(storage)?;
+                Ok(())
+            })
+        }
+    }
 }
 
 fn secure_parent(path: &Path) -> Result<()> {

@@ -438,9 +438,12 @@ fn table_exists(db: &Connection, name: &str) -> Result<bool> {
     Ok(found.is_some())
 }
 
+const FTS_COLUMN_SELECTORS: [&str; 4] = ["title:", "labels:", "project:", "search_text:"];
+
 /// Quote bare tokens containing FTS5-hostile punctuation (such as hyphens in
 /// `claw-nx` or slashes/dots in `v6/build.py`) while preserving explicit
-/// quoted phrases, parentheses, boolean/NEAR operators, and prefix wildcards.
+/// quoted phrases, column selectors (including `title:"zero-copy"` and
+/// `labels:"claw-nx"`), parentheses, boolean/NEAR operators, and prefix wildcards.
 pub(crate) fn normalize_fts_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
     let mut chars = raw.char_indices().peekable();
@@ -478,7 +481,11 @@ pub(crate) fn normalize_fts_query(raw: &str) -> String {
             chars.next();
         }
         let token = &raw[start..end];
-        out.push_str(&normalize_fts_token(token));
+        if FTS_COLUMN_SELECTORS.contains(&token) && matches!(chars.peek(), Some(&(_, '"' | '('))) {
+            out.push_str(token);
+        } else {
+            out.push_str(&normalize_fts_token(token));
+        }
     }
     out
 }
@@ -487,7 +494,7 @@ fn normalize_fts_token(token: &str) -> String {
     if matches!(token, "AND" | "OR" | "NOT" | "NEAR") || token.starts_with("NEAR/") {
         return token.to_string();
     }
-    for column in ["title:", "labels:", "project:", "search_text:"] {
+    for column in FTS_COLUMN_SELECTORS {
         if let Some(rest) = token.strip_prefix(column) {
             if !rest.is_empty() {
                 return format!("{column}{}", normalize_fts_token(rest));
@@ -523,5 +530,35 @@ fn map_search(error: TangError) -> TangError {
         TangError::new("malformed-query", "The search query is not valid FTS5.")
     } else {
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_fts_query;
+
+    #[test]
+    fn preserves_column_selectors_with_quoted_phrases_and_groups() {
+        assert_eq!(
+            normalize_fts_query(r#"title:"zero-copy""#),
+            r#"title:"zero-copy""#
+        );
+        assert_eq!(
+            normalize_fts_query(r#"labels:"claw-nx" AND project:"helios-engine""#),
+            r#"labels:"claw-nx" AND project:"helios-engine""#
+        );
+        assert_eq!(
+            normalize_fts_query(r#"title:("zero-copy" OR ring)"#),
+            r#"title:("zero-copy" OR ring)"#
+        );
+        assert_eq!(
+            normalize_fts_query("title:zero-copy"),
+            r#"title:"zero-copy""#
+        );
+        assert_eq!(
+            normalize_fts_query("search_text:v6/build.py"),
+            r#"search_text:"v6/build.py""#
+        );
+        assert_eq!(normalize_fts_query("title:zero*"), "title:zero*");
     }
 }

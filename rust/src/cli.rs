@@ -1396,7 +1396,8 @@ fn label_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         .cloned()
         .ok_or_else(|| TangError::new("invalid-label", "A label is required."))?;
     let flags = parse_flags(&args[3..])?;
-    let catalog_path = flags.catalog.unwrap_or_else(default_catalog_path);
+    let catalog_explicit = flags.catalog.is_some();
+    let catalog_path = flags.catalog.clone().unwrap_or_else(default_catalog_path);
     if !catalog_path.is_file() {
         return Err(TangError::new(
             "catalog-missing",
@@ -1410,6 +1411,32 @@ fn label_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
     } else {
         remove_label(&mut catalog, &session, &label)?
     };
+    if let Some((source_id, recorded_db)) = crate::catalog::session_index_target(&catalog, &handle)?
+    {
+        let target_index = if let Some(explicit_db) = flags.database.as_ref() {
+            explicit_db.is_file().then(|| explicit_db.clone())
+        } else {
+            let recorded = PathBuf::from(&recorded_db);
+            if !recorded_db.is_empty() && recorded.is_file() {
+                Some(recorded)
+            } else if !catalog_explicit {
+                let global = global_index_path();
+                global.is_file().then_some(global)
+            } else {
+                None
+            }
+        };
+        if let Some(index_db_path) = target_index {
+            let normalized = crate::catalog::normalize_label(&label)?;
+            crate::index_store::sync_session_label(
+                &index_db_path,
+                &source_id,
+                &normalized,
+                action == "add",
+                &stamp,
+            )?;
+        }
+    }
     let verb = if action == "add" {
         "Attached"
     } else {
