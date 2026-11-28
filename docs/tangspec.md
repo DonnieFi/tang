@@ -99,6 +99,8 @@ format is too risky to promise without repeatable recovery from real data.
 - Mermaid output.
 - A Textual or other full-screen TUI framework.
 
+Tang 2.1 does not delete this list. It amends two items, and only as optional behavior: loopback embeddings (not `sqlite-vec`, and not on the default recall path) and read-only `tang room --suggest` (it does not record a continuation edge). macOS and Windows stay unsupported. See [Tang 2.1 — local memory, Rooms, wiki, opt-in embeddings](#tang-2-1-local-memory).
+
 ## Primary Workflow
 
 1. The developer opens a fresh or existing current session `C` in Codex.
@@ -196,6 +198,8 @@ skills may use the same non-interactive Tang CLI and confirmation protocol.
 
 ## Storage, Search, And Privacy
 
+> **Superseded, 2026-11-28.** The next paragraph is the approved v1 storage contract. It is not what the live CLI opens. Tang 2.1 keeps the derived index at `~/.tang/index.db`. See [Tang 2.1 — local memory, Rooms, wiki, opt-in embeddings](#tang-2-1-local-memory).
+
 Tang uses one authoritative SQLite database per canonical project at `PROJECT/.tang/tang.db`. Git worktrees that share a Git common directory share the database at that canonical repository root; separate clones and non-Git directories receive separate databases. Create the `.tang` parent with user-only permissions when absent and the database with mode `0600` where the platform supports POSIX permissions. Use WAL, a busy timeout, transactional migrations, and safe concurrent reads. Normal commands never silently fall back to a user-global or temporary database. `--database` is an explicit diagnostic/test override; `tang demo` always uses temporary storage.
 
 ### Discovery Capsule
@@ -230,7 +234,7 @@ retained only when separately bounded and redacted.
 
 Apply the same best-effort redactor when creating capsules, showing snippets, reading context, producing annotations, and rendering graph labels. Redaction protects against accidental disclosure; it is not encryption and does not guarantee protection against forensic recovery.
 
-`tang index` writes one SQLite index at `~/.tang/index.db`. The catalog schema does not hold locators, fingerprints, or checkpoints, so this file is separate from `~/.tang/catalog.db`. Each session keeps its own project key, and its directory is a redacted tag. Browse, search, and recall read this index without a current-project filter. Graph, context, resume, and join still use the current project key. `tang purge --all` removes only that project's rows from the index and the catalog. `tang demo` always uses a temporary data directory.
+`tang index` writes one SQLite index at `~/.tang/index.db`. The catalog schema does not hold locators, fingerprints, or checkpoints, so this file is separate from `~/.tang/catalog.db`. Each session keeps its own project key, and its directory is a redacted tag. Browse, search, and recall read this index without a current-project filter. Graph, context, resume, and join still use the current project key. `tang purge --all` removes only that project's rows from the index and the catalog. `tang demo` always uses a temporary data directory. This paragraph corrected the file location. It did not retire the v1 contract above. Rooms, the optional wiki, and opt-in embeddings are in the Tang 2.1 amendment.
 
 ### Context Packs
 
@@ -388,3 +392,42 @@ The video and README must explain how Codex and GPT-5.6 contributed, but model u
 8. Close with the installation command and "Keep the blade, switch the handle."
 
 The complete video also reserves time for architecture/privacy, Codex/GPT-5.6 build evidence, and the closing callout while remaining strictly under three minutes.
+
+<a id="tang-2-1-local-memory"></a>
+
+## Tang 2.1 — local memory, Rooms, wiki, opt-in embeddings
+
+Amendment dated 2026-11-28. This section does not pretend the v1 storage paragraph was always true. That paragraph stays above, marked superseded. The crate version stays `tang 2.0.0`. "Tang 2.1" is prose for this increment, not a new semver.
+
+### Storage move
+
+The live derived index for `tang index`, `tang search`, `tang recall`, `tang join`, Rooms, `tang wiki sync`, and embeddings is `~/.tang/index.db`. Override it with `--database` or `TANG_INDEX`. Where the code sets POSIX permissions, that file is mode `0600` and its parent directory is user-only.
+
+`ProjectIdentity.database_path` still names `PROJECT/.tang/tang.db`. `index_path()` and `open_work()` do not open that path. They open the global index. The project-local path is no longer what the CLI opens.
+
+`tang catalog sync` is still the only command that creates `~/.tang/catalog.db`. Recall with `--label` or `--category` reads that catalog. Other recall reads the global index. Sync records the index path it read. `tang join` writes the continuation into that recorded path. It does not open `ProjectIdentity.database_path`.
+
+Schema `user_version` is 10 (`INDEX_SCHEMA_VERSION`), not 8. FTS5 uses `porter unicode61`. Bare hyphenated queries are quoted so they are not FTS syntax errors.
+
+### Rooms and joins
+
+Rooms are many-to-many rows in `~/.tang/index.db` (`rooms`, `room_members`), keyed by `source_id`. They group topics across projects. They do not create `continuation_edges`. `tang join` and `tang link` still record a continuation only inside one project.
+
+`tang room --suggest` is read-only. It does not write rooms, members, or edges.
+
+### Wiki (optional)
+
+The wiki is not required. `tang wiki init` stores a Markdown folder in `~/.tang/config.toml` under `[wiki]` (`dir`, and `mode` of `karpathy` or `obsidian`). Page text is not inside SQLite. `tang wiki sync` is read-only on Markdown. A page with `status: draft` is tracked and does not count as compiled coverage. `tang wiki draft` is deterministic Rust, not an LLM.
+
+### Embeddings (optional)
+
+Embeddings are opt-in. Default `tang recall` and `tang search` are FTS5. They do not contact Ollama, do not require a daemon, and do not use the network. `tang index --embed` talks only to loopback Ollama, default model `nomic-embed-text`, default endpoint `http://127.0.0.1:11434`. Vectors live in `capsule_embeddings`. `tang recall --hybrid` fuses FTS5 with in-process cosine similarity (reciprocal rank fusion). If embeddings for that model are missing, it errors. It does not silently fall back to FTS5. `--hybrid` cannot be combined with `--sort recent`.
+
+### Unchanged
+
+- No daemon is required for default recall.
+- No network is required for default recall.
+- Native logs stay read-only. Tang does not write them.
+- Linux only. macOS and Windows are unsupported.
+- Capsules stay at most 8 KiB and are redacted.
+- Redaction is best-effort, not encryption.

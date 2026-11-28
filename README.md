@@ -10,7 +10,7 @@
 
 Tang is a local Rust CLI. It indexes coding-agent sessions, searches them, and records only the continuations you confirm. The Multiverse Map is that confirmed graph.
 
-Supported readers: Codex, Grok, OpenCode, Cursor, Claude Code, Antigravity, and OpenClaw. Native logs stay read-only. Tang stores derived data in `.tang/tang.db` and, when you sync, a global catalog at `~/.tang/catalog.db`.
+Supported readers: Codex, Grok, OpenCode, Cursor, Claude Code, Antigravity, and OpenClaw. Native logs stay read-only. Tang keeps a local memory of those sessions in `~/.tang/index.db` — search, confirmed joins, optional Rooms, and an optional compiled wiki — without writing native logs.
 
 </td>
 <td width="32%" align="right" valign="top">
@@ -93,7 +93,23 @@ tang graph
 tang demo --ascii
 ```
 
-A harness is scanned only when its home flag is set, except Codex, which is the default when you pass no harness flag.
+A harness is scanned only when its home flag is set, except Codex, which is the default when you pass no harness flag. `tang index --all` reads each detected local store.
+
+## Memory
+
+The map is still only the continuations you confirm. Tang 2.1, in prose, adds local memory beside that graph: fast recall, optional Rooms, and an optional compiled wiki. The crate stays `tang 2.0.0`. None of this is required for ordinary search or for a confirmed join, and default recall needs no daemon and no network.
+
+The live store is `~/.tang/index.db`. Override it with `--database PATH` or `TANG_INDEX`. `ProjectIdentity` still names `PROJECT/.tang/tang.db`. The CLI does not open that file. `index_path()` and `open_work()` open the global index.
+
+`tang index --all` fills the index from each detected harness store. `tang index --embed` is optional. It stores `nomic-embed-text` vectors from loopback Ollama only (default `http://127.0.0.1:11434`) in `capsule_embeddings`. Passed alone, `--embed` does not scan native logs.
+
+`tang recall` and `tang search` stay on FTS5 (`porter unicode61`) and never contact Ollama. A bare hyphenated query is quoted so it is not an FTS syntax error. `tang recall --sort recent` orders by time. `tang recall --hybrid` fuses FTS5 with in-process cosine similarity and ranks by reciprocal rank fusion. It cannot be combined with `--sort recent`, `--label`, `--category`, or `--harness`. If embeddings for the model are missing, it errors and does not fall back to FTS5.
+
+`tang room add`, `tang room remove`, `tang room list`, and `tang room show` group topics across projects. Membership is many-to-many on `source_id` in `rooms` and `room_members`. A Room does not create a continuation edge. `tang join` is still same-project only. `tang room --suggest` only reads room centroids and does not write.
+
+`tang export bundle` writes a redacted Markdown bundle for a Room or for `--sources`. The wiki is optional. `tang wiki init` chooses a Markdown folder and stores it in `~/.tang/config.toml` under `[wiki]` (`dir`, `mode` `karpathy` or `obsidian`). Those pages are not inside SQLite. `tang wiki sync` is read-only on the Markdown. `tang wiki queue` and `tang wiki lint` do not modify it either. `tang wiki draft` is deterministic Rust, not a model. A page with `status: draft` does not count as compiled coverage.
+
+`--label` and `--category` on `tang recall` still read `~/.tang/catalog.db`. That file is created only by `tang catalog sync`. `tang join` writes into the database path that sync recorded, which is the global index unless you overrode it.
 
 ## Session cards
 
@@ -103,14 +119,14 @@ A harness is scanned only when its home flag is set, except Codex, which is the 
 
 ## Privacy
 
-- Project database mode is `0600`. The catalog is created only by `tang catalog sync`.
+- The index at `~/.tang/index.db` is created mode `0600`, and its parent is user-only, where the code sets POSIX permissions. The catalog at `~/.tang/catalog.db` is created only by `tang catalog sync`.
 - Capsules hold at most 8 KiB of redacted visible text.
 - Secrets, tokens, and home paths are redacted before they are stored or shown.
 - `tang recall` and `tang search` read derived databases, not native logs.
 - Joins that would cross projects are refused.
 - `tang purge` does not delete native logs.
 
-The v1 specification remains [`docs/tangspec.md`](docs/tangspec.md). The 2.0 plan is [`docs/tang-2.0.md`](docs/tang-2.0.md).
+The v1 specification remains [`docs/tangspec.md`](docs/tangspec.md), with a Tang 2.1 amendment. The 2.0 plan is [`docs/tang-2.0.md`](docs/tang-2.0.md). This increment is not a new semver.
 
 ## License
 
