@@ -14,7 +14,7 @@ The live derived index is `~/.tang/index.db` (mode `0600` where the code sets PO
 
 Search is SQLite FTS5 (`porter unicode61`) over a redacted Discovery Capsule of at most 8 KiB. Schema `user_version` is 10. Readers for Codex, Grok, OpenCode, Cursor, Claude Code, Antigravity, and OpenClaw read native logs and write only that derived index. `tang demo` is in memory and does not touch a user's real Tang database or native logs.
 
-`tang index`, `tang search`, and text `tang recall` read the global index. They do not hide a session because its project differs, and they do not open native logs. Handles such as `C1` and `G1` are still allocated per project. `tang join` refuses a source or target from another project. Optional Rooms, an optional wiki, and opt-in embeddings are under [What 2.1 added](#what-21-added). They are not required. Default recall needs no daemon and no network.
+`tang index`, `tang search`, and text `tang recall` use the global index and do not hide a session because its project differs. `tang search` and text `tang recall` do not open native logs; `tang index` reads native logs unless `--embed` is passed alone. Handles such as `C1` and `G1` are still allocated per project. `tang join` refuses a source or target from another project. Optional Rooms, an optional wiki, and opt-in embeddings are under [What 2.1 added](#what-21-added). They are not required. Default recall needs no daemon and no network.
 
 The v1 spec forbids persisted model-generated annotations. Tang still does not write a model-generated session summary. A wiki draft is deterministic Rust.
 

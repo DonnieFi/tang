@@ -20,14 +20,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tang::cli::run_with;
 use tang::discovery::{recall_index_sorted, SortMode};
 use tang::embed::{
-    cosine_shortlist_unit, document_embed_text, encode_f32_le, has_current_embeddings,
-    hybrid_recall, hybrid_recall_with_query_vector, parse_loopback_endpoint, query_embed_text,
-    reciprocal_rank_fusion, resolve_display_title, suggest_rooms, validate_embedding, FusionParams,
-    TextEmbedder, COSINE_FLOOR, DEFAULT_EMBED_MODEL, FTS_CANDIDATE_BUDGET, RRF_K,
-    VEC_CANDIDATE_BUDGET,
+    cosine_shortlist_unit, decode_f32_le, document_embed_text, embed_fingerprint, encode_f32_le,
+    has_current_embeddings, hybrid_recall, hybrid_recall_with_query_vector,
+    parse_loopback_endpoint, query_embed_text, reciprocal_rank_fusion, resolve_display_title,
+    suggest_rooms, validate_embedding, FusionParams, OllamaEmbedder, TextEmbedder, COSINE_FLOOR,
+    DEFAULT_EMBED_MODEL, FTS_CANDIDATE_BUDGET, RRF_K, VEC_CANDIDATE_BUDGET,
 };
 use tang::error::TangError;
 use tang::index_store::{compute_capsule_fingerprint, open_project_database, sync_session_fts};
+use tang::titles::{clear_title, set_title};
 
 const FIXTURE_JSON: &str = include_str!("fixtures/golden_recall_30.json");
 const EMBEDDINGS_JSON: &str = include_str!("fixtures/golden_embeddings_nomic.json");
@@ -207,6 +208,28 @@ fn seed_golden_db(db_path: &Path, fixture: &Value) {
     }
 }
 
+fn current_embed_fp(conn: &Connection, source_id: &str) -> String {
+    let (custom, title, search_text, capsule_fp): (
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT o.custom_title, s.title, COALESCE(c.search_text, ''), COALESCE(c.capsule_fingerprint, '')
+             FROM capsules AS c
+             LEFT JOIN sessions AS s ON s.source_id = c.source_id
+             LEFT JOIN session_overrides AS o
+                ON o.source_id = c.source_id AND o.project_key = c.project_key
+             WHERE c.source_id = ?1",
+            [source_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let display = resolve_display_title(custom.as_deref(), title.as_deref().unwrap_or(""));
+    embed_fingerprint(&capsule_fp, &document_embed_text(&display, &search_text))
+}
+
 fn install_sidecar(conn: &Connection, sidecar: &Value) {
     let model = sidecar["model"].as_str().unwrap();
     let dims = sidecar["dims"].as_u64().unwrap() as usize;
@@ -214,13 +237,7 @@ fn install_sidecar(conn: &Connection, sidecar: &Value) {
     assert_eq!(dims, 768);
     let sessions = sidecar["sessions"].as_object().unwrap();
     for (source_id, vector) in sessions {
-        let fp: String = conn
-            .query_row(
-                "SELECT capsule_fingerprint FROM capsules WHERE source_id = ?1",
-                [source_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let fp = current_embed_fp(conn, source_id);
         let values = json_f32(vector);
         assert_eq!(values.len(), dims, "{source_id}");
         let blob = encode_f32_le(&values).unwrap();
@@ -1214,7 +1231,421 @@ fn insert_simple(
         .unwrap();
     }
     sync_session_fts(conn, source_id).unwrap();
-    fp
+    let display = resolve_display_title(None, title);
+    embed_fingerprint(&fp, &document_embed_text(&display, search_text))
+}
+
+#[test]
+fn chunked_response_with_huge_chunk_size_errors_without_overflow() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut sock);
+        let raw = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "ffffffffffffffff\r\n",
+        );
+        let _ = sock.write_all(raw.as_bytes());
+    });
+    let endpoint = parse_loopback_endpoint(&format!("http://127.0.0.1:{port}")).unwrap();
+    let embedder = OllamaEmbedder::with_timeout(endpoint, "unit-test", Duration::from_secs(5));
+    let error = embedder.embed_batch(&["probe".to_string()]).unwrap_err();
+    handle.join().unwrap();
+    assert_eq!(error.code, "embed-unavailable");
+}
+
+#[test]
+fn refused_endpoint_error_does_not_echo_credentials() {
+    let secret_url = "http://secretuser:supersecretpass@127.0.0.1:11434";
+    let error = parse_loopback_endpoint(secret_url).unwrap_err();
+    assert_eq!(error.code, "embed-endpoint-refused");
+    assert!(
+        !error.message.contains("secretuser") && !error.message.contains("supersecretpass"),
+        "credentials leaked in error message: {}",
+        error.message
+    );
+
+    let mut stdout = Vec::new();
+    let error = run_with(
+        &[
+            "index".into(),
+            "--embed".into(),
+            "--embed-endpoint".into(),
+            "http://alice:hunter2@example.com:11434".into(),
+            "--database".into(),
+            "/tmp/tang-embed-cred-check-unused.db".into(),
+        ],
+        &mut stdout,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "embed-endpoint-refused");
+    assert!(
+        !error.message.contains("alice")
+            && !error.message.contains("hunter2")
+            && !error.message.contains("example.com"),
+        "refused endpoint leaked raw URL/credentials: {}",
+        error.message
+    );
+}
+
+#[test]
+fn title_override_invalidates_cached_embedding_and_triggers_reembed() {
+    let scratch = Scratch::new("title-invalidate");
+    let db_path = scratch.path().join("index.db");
+    let mut conn = open_project_database(&db_path).unwrap();
+    insert_simple(
+        &conn,
+        "codex:test:titled",
+        "Original title",
+        "capsule search body",
+        None,
+    );
+
+    let seen = std::cell::RefCell::new(Vec::<String>::new());
+    let embedder = ScriptedEmbedder(|texts: &[String]| {
+        seen.borrow_mut().extend(texts.iter().cloned());
+        Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+    });
+    let report = tang::embed::embed_capsules(&mut conn, "unit-test", Some(4), &embedder).unwrap();
+    assert_eq!(report.embedded, 1);
+    assert!(has_current_embeddings(&conn, "unit-test").unwrap());
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[document_embed_text("Original title", "capsule search body")]
+    );
+
+    set_title(
+        &mut conn,
+        "git:sha256:test",
+        "codex:test:titled",
+        "Renamed title",
+    )
+    .unwrap();
+    assert!(
+        !has_current_embeddings(&conn, "unit-test").unwrap(),
+        "editing a session title must invalidate its cached embedding"
+    );
+
+    seen.borrow_mut().clear();
+    let report = tang::embed::embed_capsules(&mut conn, "unit-test", Some(4), &embedder).unwrap();
+    assert_eq!(report.replaced, 1);
+    assert_eq!(report.skipped, 0);
+    assert!(has_current_embeddings(&conn, "unit-test").unwrap());
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[document_embed_text("Renamed title", "capsule search body")]
+    );
+
+    clear_title(&mut conn, "git:sha256:test", "codex:test:titled").unwrap();
+    assert!(
+        !has_current_embeddings(&conn, "unit-test").unwrap(),
+        "clearing a title override must invalidate its cached embedding"
+    );
+    seen.borrow_mut().clear();
+    let report = tang::embed::embed_capsules(&mut conn, "unit-test", Some(4), &embedder).unwrap();
+    assert_eq!(report.replaced, 1);
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[document_embed_text("Original title", "capsule search body")]
+    );
+}
+
+#[test]
+fn corrupt_and_nan_stored_blobs_self_repair_on_index_embed() {
+    let scratch = Scratch::new("self-repair");
+    let db_path = scratch.path().join("index.db");
+    let conn = open_project_database(&db_path).unwrap();
+    let fp_ok = insert_simple(&conn, "codex:test:ok", "Healthy", "healthy body", None);
+    let fp_nan = insert_simple(&conn, "codex:test:nan", "Corrupt NaN", "nan body", None);
+    let fp_short = insert_simple(
+        &conn,
+        "codex:test:short",
+        "Corrupt short",
+        "short body",
+        None,
+    );
+    let good_blob = encode_f32_le(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+    let mut nan_blob = good_blob.clone();
+    nan_blob[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let short_blob = vec![0u8; 4];
+
+    for (source_id, fp, blob) in [
+        ("codex:test:ok", &fp_ok, &good_blob),
+        ("codex:test:nan", &fp_nan, &nan_blob),
+        ("codex:test:short", &fp_short, &short_blob),
+    ] {
+        conn.execute(
+            "INSERT INTO capsule_embeddings(source_id, model, dims, capsule_fingerprint, vec, updated_at)
+             VALUES (?1, 'unit-test', 4, ?2, ?3, '')",
+            params![source_id, fp, blob],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let port = spawn_embed_server(vec![vec![0.0, 1.0, 0.0, 0.0], vec![0.0, 0.0, 1.0, 0.0]]);
+    let mut stdout = Vec::new();
+    run_with(
+        &[
+            "index".into(),
+            "--embed".into(),
+            "--embed-model".into(),
+            "unit-test".into(),
+            "--embed-endpoint".into(),
+            format!("http://127.0.0.1:{port}"),
+            "--database".into(),
+            db_path.display().to_string(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let text = String::from_utf8(stdout).unwrap();
+    assert!(
+        text.contains("Embedded 0 sessions, replaced 2, skipped 1"),
+        "expected 2 corrupt rows replaced and 1 healthy skipped, got: {text}"
+    );
+
+    let conn = Connection::open(&db_path).unwrap();
+    for source_id in ["codex:test:ok", "codex:test:nan", "codex:test:short"] {
+        let (dims, blob): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT dims, vec FROM capsule_embeddings WHERE source_id = ?1 AND model = 'unit-test'",
+                [source_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(dims, 4);
+        assert!(
+            decode_f32_le(&blob, 4).is_ok(),
+            "{source_id} blob should be valid after self-repair"
+        );
+    }
+    drop(conn);
+
+    // Subsequent embed pass should skip all 3 without touching Ollama.
+    let mut stdout = Vec::new();
+    run_with(
+        &[
+            "index".into(),
+            "--embed".into(),
+            "--embed-model".into(),
+            "unit-test".into(),
+            "--embed-endpoint".into(),
+            "http://127.0.0.1:1".into(),
+            "--database".into(),
+            db_path.display().to_string(),
+        ],
+        &mut stdout,
+    )
+    .unwrap();
+    let text = String::from_utf8(stdout).unwrap();
+    assert!(
+        text.contains("Embedded 0 sessions, replaced 0, skipped 3"),
+        "{text}"
+    );
+}
+
+#[test]
+fn custom_model_query_dim_mismatch_errors_instead_of_silent_fts_fallback() {
+    let scratch = Scratch::new("dim-mismatch");
+    let db_path = scratch.path().join("index.db");
+    let mut conn = open_project_database(&db_path).unwrap();
+    insert_simple(
+        &conn,
+        "codex:test:custom",
+        "Broadphase hash grid",
+        "flat uniform hash grid broadphase",
+        None,
+    );
+    let custom_model = "custom-embed-model";
+    let seed_embedder = ScriptedEmbedder(|texts: &[String]| {
+        Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+    });
+    let report =
+        tang::embed::embed_capsules(&mut conn, custom_model, None, &seed_embedder).unwrap();
+    assert_eq!(report.embedded, 1);
+    assert_eq!(report.dims, 4);
+
+    let drifted_embedder = ScriptedEmbedder(|texts: &[String]| {
+        Ok(texts
+            .iter()
+            .map(|_| vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .collect())
+    });
+    let error = match hybrid_recall(&conn, "broadphase", 5, custom_model, &drifted_embedder) {
+        Err(error) => error,
+        Ok(hits) => panic!(
+            "expected dimension mismatch error instead of silent FTS fallback (got {} hits)",
+            hits.len()
+        ),
+    };
+    assert_eq!(error.code, "embedding-dim-mismatch");
+    assert!(
+        error
+            .message
+            .contains(&format!("tang index --embed --embed-model {custom_model}")),
+        "error message should advise re-embedding: {}",
+        error.message
+    );
+
+    let direct_error = match hybrid_recall_with_query_vector(
+        &conn,
+        "broadphase",
+        &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        5,
+        custom_model,
+        FusionParams::default(),
+    ) {
+        Err(error) => error,
+        Ok(hits) => panic!(
+            "expected dimension mismatch error on query vector path (got {} hits)",
+            hits.len()
+        ),
+    };
+    assert_eq!(direct_error.code, "embedding-dim-mismatch");
+}
+
+#[test]
+fn sqlite_backed_2000_session_hybrid_recall_benchmark() {
+    let scratch = Scratch::new("sqlite-scale-2000");
+    let db_path = scratch.path().join("index.db");
+    let mut conn = open_project_database(&db_path).unwrap();
+
+    let mut state = 0x51a7_e000_2000_7680u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let bits = (state >> 40) as u32;
+        (bits as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let dims = 768usize;
+    let mut query_raw = Vec::with_capacity(dims);
+    for _ in 0..dims {
+        query_raw.push(next());
+    }
+    let query_vector = unit(&query_raw);
+
+    let now = "2026-10-01T00:00:00Z";
+    let tx = conn.transaction().unwrap();
+    for index in 0..2_000usize {
+        let source_id = format!("codex:scale:{index:04}");
+        let handle = format!("C{}", index + 1);
+        let title = format!("Session {index:04} architecture notes");
+        let search_text = if index == 42 || index == 100 {
+            format!("broadphase spatial hash grid discussion {index:04}")
+        } else {
+            format!("background pipeline module notes number {index:04}")
+        };
+        let content_json = serde_json::json!({
+            "schema_version": 1,
+            "excerpts": [{ "role": "user", "text": search_text }],
+        })
+        .to_string();
+        let capsule_fp = compute_capsule_fingerprint(&content_json, &search_text);
+        let embed_fp = embed_fingerprint(&capsule_fp, &document_embed_text(&title, &search_text));
+        let vec_values = if index == 1337 {
+            query_vector.clone()
+        } else {
+            let mut raw = Vec::with_capacity(dims);
+            for _ in 0..dims {
+                raw.push(next());
+            }
+            unit(&raw)
+        };
+        let blob = encode_f32_le(&vec_values).unwrap();
+        tx.execute(
+            "INSERT INTO sessions(
+                source_id, project_key, adapter, source_namespace, native_id, locator,
+                fingerprint_algorithm, fingerprint_value, project_hint, started_at,
+                updated_at, health, indexed_at, native_available, session_handle, title,
+                canonical_wing
+             ) VALUES (?1, 'git:sha256:scale', 'codex', 'scale', ?1, ?1, 'sha256', ?2, '/tmp/scale', ?3, ?3, 'complete', ?3, 1, ?4, ?5, '/tmp/scale')",
+            params![source_id, capsule_fp, now, handle, title],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO capsules(
+                source_id, project_key, schema_version, content_json, search_text,
+                capsule_fingerprint, byte_count, updated_at
+             ) VALUES (?1, 'git:sha256:scale', 1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                source_id,
+                content_json,
+                search_text,
+                capsule_fp,
+                content_json.len() as i64,
+                now
+            ],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO session_tags(source_id, tag) VALUES (?1, '/tmp/scale')",
+            params![source_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO capsule_embeddings(
+                source_id, model, dims, capsule_fingerprint, vec, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                source_id,
+                DEFAULT_EMBED_MODEL,
+                dims as i64,
+                embed_fp,
+                blob,
+                now
+            ],
+        )
+        .unwrap();
+        sync_session_fts(&tx, &source_id).unwrap();
+    }
+    tx.commit().unwrap();
+
+    let params = FusionParams::default();
+    let warm = hybrid_recall_with_query_vector(
+        &conn,
+        "broadphase spatial hash",
+        &query_vector,
+        5,
+        DEFAULT_EMBED_MODEL,
+        params,
+    )
+    .unwrap();
+    let warm_ids: Vec<&str> = warm.iter().map(|hit| hit.source_id.as_str()).collect();
+    assert!(
+        warm_ids.contains(&"codex:scale:1337"),
+        "expected vector-matched session codex:scale:1337 in hybrid results, got {warm_ids:?}"
+    );
+    assert!(
+        warm_ids.contains(&"codex:scale:0042"),
+        "expected FTS-matched session codex:scale:0042 in hybrid results, got {warm_ids:?}"
+    );
+
+    let mut samples = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let started = Instant::now();
+        let hits = hybrid_recall_with_query_vector(
+            &conn,
+            "broadphase spatial hash",
+            &query_vector,
+            5,
+            DEFAULT_EMBED_MODEL,
+            params,
+        )
+        .unwrap();
+        assert!(!hits.is_empty());
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|left, right| left.total_cmp(right));
+    let p50 = percentile(&samples, 0.50);
+    let p95 = percentile(&samples, 0.95);
+    eprintln!(
+        "sqlite 2000-session hybrid_recall_with_query_vector (FTS5 + SQLite load + cosine + RRF + hydrate; Ollama HTTP latency separate): p50 = {p50:.3}ms, p95 = {p95:.3}ms"
+    );
 }
 
 fn snapshot_counts(conn: &Connection) -> BTreeMap<String, i64> {

@@ -97,8 +97,9 @@ Usage:
   tang wiki draft (ROOM | --sources TARGET...) [--title TITLE] [--out PATH] [--wiki DIR] [--force] [--database PATH] [--json]
   tang purge --all --yes
 
-Recall searches the global catalog and does not open native logs. Search reads
-the project database. Join records a continuation only inside one project.
+Search and ordinary recall read the global index (~/.tang/index.db) and do not
+open native logs. Recall with --label or --category reads the global catalog
+(~/.tang/catalog.db). Join records a continuation only inside one project.
 Graph renders the Multiverse Map. Demo uses an in-memory graph and does not
 touch a database.
 

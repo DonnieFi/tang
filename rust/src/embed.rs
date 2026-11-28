@@ -15,6 +15,7 @@ use crate::error::{storage, Result, TangError};
 use crate::timeutil::rfc3339_now;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -252,6 +253,17 @@ pub fn document_embed_text(display_title: &str, search_text: &str) -> String {
     format!("{DOCUMENT_EMBED_PREFIX}{display_title}\n{search_text}")
 }
 
+/// Deterministic SHA-256 stamp for `capsule_embeddings.capsule_fingerprint`,
+/// binding both the capsule's stored fingerprint and the canonical document
+/// embed string (which includes the resolved display title).
+pub fn embed_fingerprint(capsule_fingerprint: &str, embed_text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(capsule_fingerprint.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(embed_text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 pub fn query_embed_text(query: &str) -> String {
     format!("{QUERY_EMBED_PREFIX}{query}")
 }
@@ -263,31 +275,31 @@ pub fn query_embed_text(query: &str) -> String {
 pub fn parse_loopback_endpoint(raw: &str) -> Result<EmbedEndpoint> {
     let trimmed = raw.trim();
     let Some(rest) = trimmed.strip_prefix("http://") else {
-        return Err(endpoint_refused(trimmed));
+        return Err(endpoint_refused());
     };
     if rest.is_empty()
         || rest
             .chars()
             .any(|ch| ch.is_whitespace() || matches!(ch, '@' | '?' | '#' | '\\'))
     {
-        return Err(endpoint_refused(trimmed));
+        return Err(endpoint_refused());
     }
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, path),
         None => (rest, ""),
     };
     if !path.is_empty() || authority.is_empty() {
-        return Err(endpoint_refused(trimmed));
+        return Err(endpoint_refused());
     }
-    let (host, port) = split_host_port(authority).map_err(|_| endpoint_refused(trimmed))?;
+    let (host, port) = split_host_port(authority).map_err(|_| endpoint_refused())?;
     let (normalized, addr_ip) = match host.as_str() {
         "127.0.0.1" => ("127.0.0.1", std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
         "localhost" => ("localhost", std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
         "::1" => ("::1", std::net::IpAddr::V6(Ipv6Addr::LOCALHOST)),
-        _ => return Err(endpoint_refused(trimmed)),
+        _ => return Err(endpoint_refused()),
     };
     if !(1..=65535).contains(&port) {
-        return Err(endpoint_refused(trimmed));
+        return Err(endpoint_refused());
     }
     let addr = SocketAddr::new(addr_ip, port);
     let origin = if normalized == "::1" {
@@ -422,8 +434,7 @@ pub fn embed_capsules(
         let had_row = existing.contains_key(&input.source_id);
         let current = had_row
             && existing.get(&input.source_id).is_some_and(|row| {
-                let blob_ok = row.dims > 0 && row.blob.len() == row.dims.saturating_mul(4);
-                blob_ok && row.fingerprint == input.fingerprint
+                row.fingerprint == input.fingerprint && decode_f32_le(&row.blob, row.dims).is_ok()
             });
         let stored_dims = existing
             .get(&input.source_id)
@@ -616,7 +627,7 @@ pub fn hybrid_recall_with_params(
             "Embedder returned more than one query vector.",
         ));
     }
-    validate_embedding(&vector, known_model_dims(model))?;
+    ensure_query_dims_match(&vector, &aligned, model)?;
     recall_aligned(conn, query, &vector, limit, params, &aligned)
 }
 
@@ -634,8 +645,31 @@ pub fn hybrid_recall_with_query_vector(
     if aligned.is_empty() {
         return Err(embeddings_required());
     }
-    validate_embedding(query_vector, Some(aligned[0].unit.len()))?;
+    ensure_query_dims_match(query_vector, &aligned, model)?;
     recall_aligned(conn, query, query_vector, limit, params, &aligned)
+}
+
+fn ensure_query_dims_match(
+    query_vector: &[f32],
+    aligned: &[AlignedEmbedding],
+    model: &str,
+) -> Result<()> {
+    validate_embedding(query_vector, None)?;
+    if let Some(mismatched) = aligned
+        .iter()
+        .find(|row| row.unit.len() != query_vector.len())
+    {
+        return Err(TangError::new(
+            "embedding-dim-mismatch",
+            format!(
+                "Query embedding dimension {} does not match stored embeddings (dimension {}) for model '{model}'. Re-run `tang index --embed --embed-model {model}`.",
+                query_vector.len(),
+                mismatched.unit.len()
+            ),
+        ));
+    }
+    validate_embedding(query_vector, known_model_dims(model))?;
+    Ok(())
 }
 
 fn recall_aligned(
@@ -1030,8 +1064,8 @@ fn ordered_pair<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
 fn consistent_dims(existing: &BTreeMap<String, ExistingEmbedding>) -> Option<usize> {
     let mut dims = existing
         .values()
-        .map(|row| row.dims)
-        .filter(|dims| *dims > 0);
+        .filter(|row| decode_f32_le(&row.blob, row.dims).is_ok())
+        .map(|row| row.dims);
     let first = dims.next()?;
     if dims.all(|value| value == first) {
         Some(first)
@@ -1084,11 +1118,13 @@ fn load_embed_inputs(conn: &Connection) -> Result<Vec<EmbedInput>> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(storage)?;
     let mut inputs = Vec::with_capacity(rows.len());
-    for (source_id, custom, title, search_text, fingerprint) in rows {
+    for (source_id, custom, title, search_text, capsule_fp) in rows {
         let display = resolve_display_title(custom.as_deref(), title.as_deref().unwrap_or(""));
+        let text = document_embed_text(&display, &search_text);
+        let fingerprint = embed_fingerprint(&capsule_fp, &text);
         inputs.push(EmbedInput {
             source_id,
-            text: document_embed_text(&display, &search_text),
+            text,
             fingerprint,
         });
     }
@@ -1141,15 +1177,41 @@ fn load_aligned_embeddings(conn: &Connection, model: &str) -> Result<Vec<Aligned
         return Ok(Vec::new());
     }
     let expected_dims = known_model_dims(model);
-    let mut statement = conn
-        .prepare(
-            "SELECT e.source_id, e.dims, e.capsule_fingerprint, e.vec, c.capsule_fingerprint
-             FROM capsule_embeddings AS e
-             JOIN capsules AS c ON c.source_id = e.source_id
-             WHERE e.model = ?1
-             ORDER BY e.source_id",
-        )
-        .map_err(storage)?;
+    let has_sessions = table_exists(conn, "sessions")?;
+    let has_overrides = has_sessions && table_exists(conn, "session_overrides")?;
+    let session_join = if has_sessions {
+        "LEFT JOIN sessions AS s ON s.source_id = c.source_id"
+    } else {
+        ""
+    };
+    let override_join = if has_overrides {
+        "LEFT JOIN session_overrides AS o ON o.source_id = c.source_id AND o.project_key = c.project_key"
+    } else {
+        ""
+    };
+    let custom_expr = if has_overrides {
+        "o.custom_title"
+    } else {
+        "NULL"
+    };
+    let title_expr = if has_sessions { "s.title" } else { "NULL" };
+    let sql = format!(
+        "SELECT e.source_id,
+                e.dims,
+                e.capsule_fingerprint,
+                e.vec,
+                {custom_expr},
+                {title_expr},
+                COALESCE(c.search_text, ''),
+                COALESCE(c.capsule_fingerprint, '')
+         FROM capsule_embeddings AS e
+         JOIN capsules AS c ON c.source_id = e.source_id
+         {session_join}
+         {override_join}
+         WHERE e.model = ?1
+         ORDER BY e.source_id"
+    );
+    let mut statement = conn.prepare(&sql).map_err(storage)?;
     let rows = statement
         .query_map([model], |row| {
             Ok((
@@ -1157,14 +1219,20 @@ fn load_aligned_embeddings(conn: &Connection, model: &str) -> Result<Vec<Aligned
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })
         .map_err(storage)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(storage)?;
     let mut aligned = Vec::new();
-    for (source_id, dims, stored_fp, blob, current_fp) in rows {
+    for (source_id, dims, stored_fp, blob, custom, title, search_text, capsule_fp) in rows {
+        let display = resolve_display_title(custom.as_deref(), title.as_deref().unwrap_or(""));
+        let embed_text = document_embed_text(&display, &search_text);
+        let current_fp = embed_fingerprint(&capsule_fp, &embed_text);
         if stored_fp != current_fp {
             continue;
         }
@@ -1343,12 +1411,10 @@ fn embeddings_required() -> TangError {
     )
 }
 
-fn endpoint_refused(raw: &str) -> TangError {
+fn endpoint_refused() -> TangError {
     TangError::new(
         "embed-endpoint-refused",
-        format!(
-            "Refusing embed endpoint '{raw}'. Only loopback http://127.0.0.1, http://localhost, and http://[::1] (optional port) are allowed."
-        ),
+        "Refusing embed endpoint. Only loopback http://127.0.0.1, http://localhost, and http://[::1] (optional port) are allowed.",
     )
 }
 
@@ -1502,14 +1568,17 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>> {
         if size == 0 {
             break;
         }
-        if body.len() < size + 2 {
+        let end = size
+            .checked_add(2)
+            .ok_or_else(|| embed_unavailable("Invalid chunk size in Ollama response."))?;
+        if body.len() < end {
             return Err(embed_unavailable("Truncated chunked Ollama response."));
         }
         out.extend_from_slice(&body[..size]);
-        if &body[size..size + 2] != b"\r\n" {
+        if &body[size..end] != b"\r\n" {
             return Err(embed_unavailable("Malformed chunked Ollama response."));
         }
-        body = &body[size + 2..];
+        body = &body[end..];
     }
     Ok(out)
 }
@@ -1581,7 +1650,27 @@ mod tests {
         for raw in refused {
             let error = parse_loopback_endpoint(raw).expect_err(raw);
             assert_eq!(error.code, "embed-endpoint-refused", "{raw}");
+            assert!(
+                !error.message.contains("user:pass"),
+                "refused endpoint error must not echo credentials: {}",
+                error.message
+            );
         }
+    }
+
+    #[test]
+    fn decode_chunked_handles_huge_chunk_size_without_overflow() {
+        for payload in [
+            b"ffffffffffffffff\r\n".as_slice(),
+            b"fffffffffffffffe\r\n".as_slice(),
+        ] {
+            let error = decode_chunked(payload).unwrap_err();
+            assert_eq!(error.code, "embed-unavailable");
+        }
+        assert_eq!(
+            decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(),
+            b"hello"
+        );
     }
 
     #[test]

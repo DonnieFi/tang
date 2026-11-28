@@ -401,7 +401,7 @@ Amendment dated 2026-11-28. This section does not pretend the v1 storage paragra
 
 ### Storage move
 
-The live derived index for `tang index`, `tang search`, `tang recall`, `tang join`, Rooms, `tang wiki sync`, and embeddings is `~/.tang/index.db`. Override it with `--database` or `TANG_INDEX`. Where the code sets POSIX permissions, that file is mode `0600` and its parent directory is user-only.
+The live derived index for `tang index`, `tang search`, `tang recall`, Rooms, `tang wiki sync`, and embeddings is `~/.tang/index.db`. Override it with `--database` or `TANG_INDEX`. Where the code sets POSIX permissions, that file is mode `0600` and its parent directory is user-only.
 
 `ProjectIdentity.database_path` still names `PROJECT/.tang/tang.db`. `index_path()` and `open_work()` do not open that path. They open the global index.
 
