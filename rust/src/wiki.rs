@@ -2413,7 +2413,7 @@ pub struct WikiDraftOptions {
     pub force: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WikiDraftResult {
     pub title: String,
     pub status: String,
@@ -2522,6 +2522,18 @@ fn render_wiki_draft_markdown(
     if let Some(room_name) = room {
         lines.push(format!("room: {}", yaml_double_quoted(room_name)));
     }
+    let all_models: Vec<String> = {
+        let mut set = BTreeSet::new();
+        for src in sources {
+            for model in &src.metadata.models {
+                set.insert(model.clone());
+            }
+        }
+        set.into_iter().collect()
+    };
+    if !all_models.is_empty() {
+        lines.push(format!("models: {}", yaml_flow_string_list(&all_models)));
+    }
     lines.push("tang_sources:".to_string());
     for src in sources {
         let m = &src.member;
@@ -2537,6 +2549,15 @@ fn render_wiki_draft_markdown(
             "    compiled_fingerprint: {}",
             yaml_double_quoted(&m.capsule_fingerprint)
         ));
+        if !src.metadata.models.is_empty() {
+            lines.push(format!(
+                "    models: {}",
+                yaml_flow_string_list(&src.metadata.models)
+            ));
+        }
+        if let Some(commit) = src.metadata.git_commit.as_deref() {
+            lines.push(format!("    git_commit: {}", yaml_double_quoted(commit)));
+        }
     }
     lines.push("---".to_string());
     lines.push(String::new());
@@ -2547,6 +2568,37 @@ fn render_wiki_draft_markdown(
         "> **Draft Scaffold** — Generated deterministically by Tang (`status: draft`). Replace the claim-citation slots below with verified synthesis, link this page from `index.md`, and change `status: draft` to `status: compiled` when ready."
             .to_string(),
     );
+    lines.push(String::new());
+
+    lines.push("## Recreation Summary".to_string());
+    lines.push(String::new());
+    lines.push("| Handle | Models | Git Commit | Attachments | URLs |".to_string());
+    lines.push("| --- | --- | --- | --- | --- |".to_string());
+    for src in sources {
+        let m = &src.member;
+        let meta = &src.metadata;
+        let models_cell = format_wiki_table_code_list(&meta.models);
+        let git_cell = match (meta.git_branch.as_deref(), meta.git_commit.as_deref()) {
+            (Some(branch), Some(commit)) => format!(
+                "`{}` (`{}`)",
+                escape_wiki_table_cell(commit),
+                escape_wiki_table_cell(branch)
+            ),
+            (None, Some(commit)) => format!("`{}`", escape_wiki_table_cell(commit)),
+            (Some(branch), None) => format!("`{}`", escape_wiki_table_cell(branch)),
+            (None, None) => "-".to_string(),
+        };
+        let attachments_cell = format_wiki_table_code_list(&meta.attachments);
+        let urls_cell = format_wiki_table_code_list(&meta.urls);
+        lines.push(format!(
+            "| `{}` | {} | {} | {} | {} |",
+            escape_wiki_table_cell(&m.project_qualified_handle),
+            models_cell,
+            git_cell,
+            attachments_cell,
+            urls_cell
+        ));
+    }
     lines.push(String::new());
 
     lines.push("## Key Decisions".to_string());
@@ -2609,6 +2661,7 @@ fn render_wiki_draft_markdown(
             "- **Capsule Fingerprint:** `{}`",
             escape_inline_code(&m.capsule_fingerprint)
         ));
+        append_draft_recreation_lines(&mut lines, &src.metadata);
 
         if src.excerpts.is_empty() {
             lines.push(String::new());
@@ -2631,6 +2684,99 @@ fn render_wiki_draft_markdown(
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+fn append_draft_recreation_lines(lines: &mut Vec<String>, meta: &crate::metadata::SessionMetadata) {
+    if !meta.models.is_empty() {
+        let joined = meta
+            .models
+            .iter()
+            .map(|m| format!("`{}`", escape_inline_code(m)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **Models:** {joined}"));
+    }
+    if let Some(effort) = meta.reasoning_effort.as_deref() {
+        lines.push(format!("- **Effort:** `{}`", escape_inline_code(effort)));
+    }
+    if let Some(version) = meta.harness_version.as_deref() {
+        lines.push(format!(
+            "- **Harness Version:** `{}`",
+            escape_inline_code(version)
+        ));
+    }
+    match (meta.git_branch.as_deref(), meta.git_commit.as_deref()) {
+        (Some(branch), Some(commit)) => {
+            lines.push(format!(
+                "- **Git:** `{}` @ `{}`",
+                escape_inline_code(branch),
+                escape_inline_code(commit)
+            ));
+        }
+        (Some(branch), None) => {
+            lines.push(format!("- **Git:** `{}`", escape_inline_code(branch)));
+        }
+        (None, Some(commit)) => {
+            lines.push(format!("- **Git:** `{}`", escape_inline_code(commit)));
+        }
+        (None, None) => {}
+    }
+    if !meta.attachments.is_empty() {
+        let joined = meta
+            .attachments
+            .iter()
+            .map(|a| format!("`{}`", escape_inline_code(a)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **Attachments:** {joined}"));
+    }
+    if !meta.urls.is_empty() {
+        let joined = meta
+            .urls
+            .iter()
+            .map(|u| format!("`{}`", escape_inline_code(u)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **URLs:** {joined}"));
+    }
+    match (meta.tokens.as_ref(), meta.cost_usd) {
+        (Some(usage), Some(cost)) => lines.push(format!(
+            "- **Tokens/Cost:** {} ({})",
+            crate::metadata::format_token_usage(usage),
+            crate::metadata::format_cost_usd(cost)
+        )),
+        (Some(usage), None) => lines.push(format!(
+            "- **Tokens/Cost:** {}",
+            crate::metadata::format_token_usage(usage)
+        )),
+        (None, Some(cost)) => lines.push(format!(
+            "- **Tokens/Cost:** {}",
+            crate::metadata::format_cost_usd(cost)
+        )),
+        (None, None) => {}
+    }
+}
+
+fn yaml_flow_string_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| yaml_double_quoted(item)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn escape_wiki_table_cell(text: &str) -> String {
+    text.replace('|', "\\|")
+        .replace('`', "'")
+        .replace("[[", "[\\[")
+}
+
+fn format_wiki_table_code_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "-".to_string();
+    }
+    items
+        .iter()
+        .map(|item| format!("`{}`", escape_wiki_table_cell(item)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn yaml_double_quoted(value: &str) -> String {
@@ -2913,6 +3059,7 @@ pub fn draft_json(result: &WikiDraftResult) -> String {
                 "excerpt_count": src.excerpts.len(),
                 "handle": src.member.project_qualified_handle,
                 "harness": src.member.harness,
+                "metadata": src.metadata.to_json(),
                 "raw_handle": src.member.handle,
                 "source_id": src.member.source_id,
                 "status": "draft",

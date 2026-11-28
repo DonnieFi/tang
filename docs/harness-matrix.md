@@ -15,8 +15,9 @@ Legend: **yes** · **no**
 | `tang skill install` | yes | no | yes | no | yes | no | no |
 | Current-target lookup | yes | no | yes | no | no | no | no |
 | Writes native logs | no | no | no | no | no | no | no |
+| Native recreation metadata (`session_metadata`) | models, providers, effort, version, git | models, effort, git | models, providers, version, tokens, cost | models | models, version, git branch | models | models, providers, effort |
 
-`tang index` scans a harness only when its `--*-home` flag is set, except Codex, which is the default when no harness flag is set. `tang index --all` reads each detected local store. The scan reads that harness store into `~/.tang/index.db`, not only the working directory. It does not open `PROJECT/.tang/tang.db`. A session from another directory is kept and tagged with that directory. A second run from another directory updates the same file. Symlinked logs are skipped. An unchanged fingerprint is not parsed again. A fresh database is `user_version` 10 (`INDEX_SCHEMA_VERSION`). FTS5 is `porter unicode61`.
+`tang index` scans a harness only when its `--*-home` flag is set, except Codex, which is the default when no harness flag is set. `tang index --all` reads each detected local store. The scan reads that harness store into `~/.tang/index.db`, not only the working directory. It does not open `PROJECT/.tang/tang.db`. A session from another directory is kept and tagged with that directory. A second run from another directory updates the same file. Symlinked logs are skipped. An unchanged fingerprint is not parsed again. A fresh database is `user_version` 11 (`INDEX_SCHEMA_VERSION`). FTS5 is `porter unicode61`. Across every harness, Tang also derives `first_prompt`, sanitized `urls`, redacted `attachments`, and `#prompt` / `#benchmark-prompt` auto-Room enrollments from visible turns; native fields (`models`, `effort`, `git`, `tokens/cost`) are populated wherever the harness logs them.
 
 **Notes:**
 

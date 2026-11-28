@@ -155,3 +155,24 @@ tang room --suggest
 ```
 
 Default `tang recall` and `tang search` remain 100% pure FTS5 even after embeddings are stored—`--hybrid` is always explicit.
+
+---
+
+## 7. Capture & replay benchmark prompts (`#benchmark-prompt`, `tang recipe`)
+
+When you want to replay a prompt across newer models without digging through old transcripts, include `#prompt` or `#benchmark-prompt` in a user turn (outside fenced code blocks). On the next `tang index --all`, Tang automatically records recreation metadata in `session_metadata` and enrolls the session into the `prompts` (and `benchmark-prompts`) Room—without creating continuation edges.
+
+```bash
+# Find prior runs that used a specific model (or referenced a URL)
+tang recall --model "gpt-6.1" "edo"
+
+# Print a copy-ready Recreation Card for a Room or direct session handle
+tang recipe benchmark-prompts
+tang recipe workspace/C222 --out /tmp/c222-recipe.md
+
+# Export only the user prompts (stripping assistant chatter) or just opening prompts
+tang export bundle benchmark-prompts --prompts-only --out /tmp/benchmark-prompts.md
+tang export bundle benchmark-prompts --first-prompt --json
+```
+
+Each Recreation Card includes the project-qualified handle, harness and version, recorded models/providers/effort, git branch and commit, verbatim redacted opening prompt (plus any follow-up `#prompt` / `#benchmark-prompt` turns in backtick-safe fences), redacted attachments, sanitized URLs, and token/cost footprint when logged by the harness. `tang wiki draft` also includes a compact `## Recreation Summary` table so Karpathy-style wiki synthesis keeps those reproducibility details on hand.

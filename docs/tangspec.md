@@ -407,13 +407,17 @@ The live derived index for `tang index`, `tang search`, `tang recall`, Rooms, `t
 
 `tang catalog sync` is still the only command that creates `~/.tang/catalog.db`. Recall with `--label` or `--category` reads that catalog. Other recall reads the global index. Sync records the index path it read. `tang join` writes the continuation into that recorded path, not into `ProjectIdentity.database_path`. A sync of the default index records `~/.tang/index.db`.
 
-Schema `user_version` is 10 (`INDEX_SCHEMA_VERSION`), not 8. FTS5 uses `porter unicode61`. Bare hyphenated queries are quoted so they are not FTS syntax errors.
+Schema `user_version` is 11 (`INDEX_SCHEMA_VERSION`), not 8. FTS5 uses `porter unicode61`. Bare hyphenated queries are quoted so they are not FTS syntax errors. Table `session_metadata` stores redacted, bounded recreation metadata (`models_json`, `providers_json`, `reasoning_effort`, `harness_version`, `git_branch`, `git_commit`, `first_prompt`, `urls_json`, `attachments_json`, `tokens_json`, `cost_usd`) keyed by `source_id`.
 
-### Rooms and joins
+### Rooms, prompts, recipes, and joins
 
 Rooms are many-to-many rows in `~/.tang/index.db` (`rooms`, `room_members`), keyed by `source_id`. They group topics across projects. They do not create `continuation_edges`. `tang join` and `tang link` still record a continuation only inside one project.
 
-`tang room --suggest` is read-only. It does not write rooms, members, or edges.
+During indexing, standalone `#prompt` and `#benchmark-prompt` tags in user turns (ignoring fenced code blocks) auto-enroll sessions into the `prompts` and `benchmark-prompts` Rooms without creating `continuation_edges`. `tang recall` and `tang search` support `--model SUBSTR` and `--url SUBSTR` filters against `session_metadata`.
+
+`tang recipe` emits deterministic, redacted Markdown Recreation Cards (or `schema_version: 1` JSON) for an existing Room or direct session target(s), and `tang export bundle` supports `--prompts-only` and `--first-prompt` (where `--first-prompt` implies `--prompts-only`) while exposing hydrated `session_metadata`.
+
+`tang room --suggest` is read-only and bounded (`--limit`, `--min-cosine`, `--max-clusters`) using complete-linkage clustering to avoid single-linkage chaining. It does not write rooms, members, or edges.
 
 ### Wiki (optional)
 

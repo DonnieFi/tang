@@ -188,6 +188,72 @@ impl SessionMetadata {
             }
         }
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+            && self.providers.is_empty()
+            && self.reasoning_effort.is_none()
+            && self.harness_version.is_none()
+            && self.git_branch.is_none()
+            && self.git_commit.is_none()
+            && self.first_prompt.is_none()
+            && self.urls.is_empty()
+            && self.attachments.is_empty()
+            && self.tokens.is_none()
+            && self.cost_usd.is_none()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "attachments": self.attachments,
+            "cost_usd": self.cost_usd,
+            "first_prompt": self.first_prompt,
+            "git_branch": self.git_branch,
+            "git_commit": self.git_commit,
+            "harness_version": self.harness_version,
+            "models": self.models,
+            "providers": self.providers,
+            "reasoning_effort": self.reasoning_effort,
+            "tokens": self.tokens.as_ref().map(TokenUsage::to_json),
+            "urls": self.urls,
+        })
+    }
+}
+
+/// Format recorded token usage as a concise, deterministic human-readable summary.
+pub fn format_token_usage(usage: &TokenUsage) -> String {
+    let mut parts = vec![
+        format!("in {}", usage.input),
+        format!("out {}", usage.output),
+    ];
+    if usage.reasoning > 0 {
+        parts.push(format!("reasoning {}", usage.reasoning));
+    }
+    if usage.cache_read > 0 || usage.cache_write > 0 {
+        parts.push(format!(
+            "cache r:{} w:{}",
+            usage.cache_read, usage.cache_write
+        ));
+    }
+    parts.join(" / ")
+}
+
+/// Format recorded USD cost cleanly (e.g. `$0.0142`, `$1.25`).
+pub fn format_cost_usd(cost: f64) -> String {
+    if !cost.is_finite() {
+        return "$0.00".to_string();
+    }
+    let raw = format!("{cost:.4}");
+    let trimmed = if let Some((whole, frac)) = raw.split_once('.') {
+        let mut kept = frac.trim_end_matches('0');
+        if kept.len() < 2 {
+            kept = &frac[..2];
+        }
+        format!("{whole}.{kept}")
+    } else {
+        raw
+    };
+    format!("${trimmed}")
 }
 
 fn clean_opt(value: &Option<String>) -> Option<String> {

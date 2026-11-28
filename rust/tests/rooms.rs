@@ -1719,3 +1719,626 @@ fn global_handle_disambiguation_and_raw_before_redacted_target_matching() {
     let exp_json: Value = serde_json::from_str(&stdout_str(&exp_out)).unwrap();
     assert_eq!(exp_json["source_count"], 3);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn seed_session_metadata(
+    conn: &Connection,
+    source_id: &str,
+    models: &[&str],
+    providers: &[&str],
+    reasoning_effort: &str,
+    harness_version: &str,
+    git_branch: &str,
+    git_commit: &str,
+    first_prompt: &str,
+    urls: &[&str],
+    attachments: &[&str],
+    tokens_json: &str,
+    cost_usd: Option<f64>,
+) {
+    conn.execute(
+        "INSERT INTO session_metadata(
+            source_id, models_json, providers_json, reasoning_effort, harness_version,
+            git_branch, git_commit, first_prompt, urls_json, attachments_json,
+            tokens_json, cost_usd, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '2026-11-28T09:00:00Z')",
+        rusqlite::params![
+            source_id,
+            json!(models).to_string(),
+            json!(providers).to_string(),
+            reasoning_effort,
+            harness_version,
+            git_branch,
+            git_commit,
+            first_prompt,
+            json!(urls).to_string(),
+            json!(attachments).to_string(),
+            tokens_json,
+            cost_usd,
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn export_bundle_prompts_only_first_prompt_and_recreation_metadata() {
+    let dir = TempDir::new("prompts-only-meta");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let db_path = dir.path().join("index.db");
+    let db_arg = db_path.to_str().unwrap();
+
+    let native_codex = dir.path().join("native/rollout-prompts.jsonl");
+    let prompt_one = concat!(
+        "<environment_context><cwd>/home/alice/repos/bench</cwd></environment_context>\n",
+        "Benchmark cold cache latency with API_KEY=secret_prompt_1 in /home/alice/repos/bench"
+    );
+    let assistant_one = "ASSISTANT_CHATTER_ONE: here is a long verbose explanation.";
+    let prompt_two = "Follow-up user prompt: compare against warm cache";
+    let assistant_two = "ASSISTANT_CHATTER_TWO: another long assistant reply.";
+    write_codex_rollout(
+        &native_codex,
+        "uuid-prompts-1",
+        "/home/alice/repos/bench",
+        &[
+            ("user", prompt_one),
+            ("agent", assistant_one),
+            ("user", prompt_two),
+            ("agent", assistant_two),
+        ],
+    );
+
+    let conn = open_project_database(&db_path).unwrap();
+    seed_session(
+        &conn,
+        "codex:default:uuid-prompts-1",
+        "git:sha256:bench",
+        "codex",
+        "uuid-prompts-1",
+        "C1",
+        "/home/alice/repos/bench",
+        "/home/alice/repos/bench",
+        "Cold cache benchmark",
+        "2026-11-28T09:00:00Z",
+        native_codex.to_str().unwrap(),
+        &[("user", "fallback")],
+        "Cold cache benchmark",
+    );
+    seed_session_metadata(
+        &conn,
+        "codex:default:uuid-prompts-1",
+        &["gpt-6.1-terra"],
+        &["openai"],
+        "high",
+        "0.145.0",
+        "feat/bench",
+        "abcdef0123456789abcdef0123456789abcdef01",
+        "Benchmark cold cache latency",
+        &["https://github.com/org/bench/pull/12"],
+        &["docs/bench.md", "~/shots/perf.png"],
+        r#"{"input":1200,"output":450,"reasoning":80,"cache":{"read":300,"write":50}}"#,
+        Some(0.0142),
+    );
+
+    // Session with assistant-only excerpts to verify --first-prompt falls back
+    // to session_metadata.first_prompt (and still redacts/strips).
+    seed_session(
+        &conn,
+        "grok:default:g-fallback",
+        "git:sha256:bench",
+        "grok",
+        "g-fallback",
+        "G1",
+        "/home/alice/repos/bench",
+        "/home/alice/repos/bench",
+        "Fallback prompt session",
+        "2026-11-28T09:10:00Z",
+        "",
+        &[("agent", "ASSISTANT_ONLY_REPLY")],
+        "Fallback prompt session",
+    );
+    seed_session_metadata(
+        &conn,
+        "grok:default:g-fallback",
+        &["grok-4-heavy"],
+        &[],
+        "xhigh",
+        "",
+        "",
+        "1111222233334444",
+        "Metadata fallback prompt with TOKEN=fallback_secret_99 in /home/alice/data.csv",
+        &[],
+        &[],
+        "{}",
+        None,
+    );
+    drop(conn);
+
+    // 1. Default export bundle includes recreation metadata in Markdown and --json.
+    let full_out = run_tang(
+        &home,
+        &[
+            "export",
+            "bundle",
+            "--sources",
+            "bench/C1",
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(
+        full_out.status.success(),
+        "stderr: {}",
+        stderr_str(&full_out)
+    );
+    let full_json: Value = serde_json::from_str(&stdout_str(&full_out)).unwrap();
+    assert_eq!(full_json["excerpt_filter"], "all");
+    assert_eq!(
+        full_json["sources"][0]["metadata"]["models"][0],
+        "gpt-6.1-terra"
+    );
+    assert_eq!(
+        full_json["sources"][0]["metadata"]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(
+        full_json["sources"][0]["metadata"]["harness_version"],
+        "0.145.0"
+    );
+    assert_eq!(
+        full_json["sources"][0]["metadata"]["git_branch"],
+        "feat/bench"
+    );
+    assert_eq!(full_json["sources"][0]["metadata"]["cost_usd"], 0.0142);
+    let full_md = full_json["markdown"].as_str().unwrap();
+    assert!(full_md.contains("- **Models:** `gpt-6.1-terra`"));
+    assert!(full_md.contains("- **Effort:** `high`"));
+    assert!(full_md.contains("- **Harness Version:** `0.145.0`"));
+    assert!(
+        full_md.contains("- **Git:** `feat/bench` @ `abcdef0123456789abcdef0123456789abcdef01`")
+    );
+    assert!(full_md.contains("- **Attachments:** `docs/bench.md`, `~/shots/perf.png`"));
+    assert!(full_md.contains("- **URLs:** `https://github.com/org/bench/pull/12`"));
+    assert!(full_md.contains(
+        "- **Tokens/Cost:** in 1200 / out 450 / reasoning 80 / cache r:300 w:50 ($0.0142)"
+    ));
+    assert!(full_md.contains("ASSISTANT_CHATTER_ONE"));
+
+    // 2. --prompts-only strips ALL assistant chatter while keeping all user turns redacted & stripped.
+    let po_out = run_tang(
+        &home,
+        &[
+            "export",
+            "bundle",
+            "--sources",
+            "bench/C1",
+            "--prompts-only",
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(po_out.status.success(), "stderr: {}", stderr_str(&po_out));
+    let po_json: Value = serde_json::from_str(&stdout_str(&po_out)).unwrap();
+    assert_eq!(po_json["excerpt_filter"], "prompts-only");
+    let po_excerpts = po_json["sources"][0]["excerpts"].as_array().unwrap();
+    assert_eq!(po_excerpts.len(), 2);
+    assert!(po_excerpts.iter().all(|e| e["role"] == "user"));
+    let po_md = po_json["markdown"].as_str().unwrap();
+    assert!(po_md.contains(
+        "Benchmark cold cache latency with API_KEY=[REDACTED:credential] in ~/repos/bench"
+    ));
+    assert!(po_md.contains("Follow-up user prompt: compare against warm cache"));
+    assert!(!po_md.contains("ASSISTANT_CHATTER_ONE"));
+    assert!(!po_md.contains("ASSISTANT_CHATTER_TWO"));
+    assert!(!po_md.contains("<environment_context>"));
+    assert!(!po_md.contains("secret_prompt_1"));
+    assert!(!po_md.contains("/home/alice"));
+
+    // 3. --first-prompt keeps only first user prompt per source, falling back to metadata.first_prompt.
+    // Combining --prompts-only --first-prompt cleanly implies --first-prompt.
+    let fp_out = run_tang(
+        &home,
+        &[
+            "export",
+            "bundle",
+            "--sources",
+            "bench/C1",
+            "bench/G1",
+            "--prompts-only",
+            "--first-prompt",
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(fp_out.status.success(), "stderr: {}", stderr_str(&fp_out));
+    let fp_json: Value = serde_json::from_str(&stdout_str(&fp_out)).unwrap();
+    assert_eq!(fp_json["excerpt_filter"], "first-prompt");
+    let c1_excerpts = fp_json["sources"][0]["excerpts"].as_array().unwrap();
+    assert_eq!(c1_excerpts.len(), 1);
+    assert_eq!(c1_excerpts[0]["role"], "user");
+    let g1_excerpts = fp_json["sources"][1]["excerpts"].as_array().unwrap();
+    assert_eq!(g1_excerpts.len(), 1);
+    assert_eq!(g1_excerpts[0]["role"], "user");
+    let fp_md = fp_json["markdown"].as_str().unwrap();
+    assert!(!fp_md.contains("Follow-up user prompt"));
+    assert!(!fp_md.contains("ASSISTANT_CHATTER_ONE"));
+    assert!(!fp_md.contains("ASSISTANT_ONLY_REPLY"));
+    assert!(
+        fp_md.contains("Metadata fallback prompt with TOKEN=[REDACTED:credential] in ~/data.csv")
+    );
+    assert!(!fp_md.contains("fallback_secret_99"));
+
+    // 4. Older DB without session_metadata table degrades gracefully to empty metadata.
+    let legacy_db = dir.path().join("legacy.db");
+    fs::copy(&db_path, &legacy_db).unwrap();
+    let legacy_conn = Connection::open(&legacy_db).unwrap();
+    legacy_conn
+        .execute("DROP TABLE session_metadata", [])
+        .unwrap();
+    drop(legacy_conn);
+    let legacy_out = run_tang(
+        &home,
+        &[
+            "export",
+            "bundle",
+            "--sources",
+            "bench/C1",
+            "--database",
+            legacy_db.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        legacy_out.status.success(),
+        "stderr: {}",
+        stderr_str(&legacy_out)
+    );
+    let legacy_json: Value = serde_json::from_str(&stdout_str(&legacy_out)).unwrap();
+    assert_eq!(legacy_json["sources"][0]["metadata"]["models"], json!([]));
+    assert!(!legacy_json["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("- **Models:**"));
+}
+
+#[test]
+fn recipe_command_renders_recreation_cards_for_room_and_handles_and_refuses_symlinks() {
+    let dir = TempDir::new("recipe-cards");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let db_path = dir.path().join("index.db");
+    let db_arg = db_path.to_str().unwrap();
+
+    let native_codex = dir.path().join("native/rollout-recipe.jsonl");
+    let opening_prompt = concat!(
+        "<environment_context><cwd>/home/alice/work/cinema</cwd></environment_context>\n",
+        "#benchmark-prompt Generate an Edo canal samurai clip with ```code``` fence and API_KEY=secret_recipe_1"
+    );
+    let tagged_followup =
+        "Second reusable template #prompt: refine camera pan at /home/alice/work/cinema/shot.png";
+    let ordinary_followup = "Now tweak the frame rate slightly (no hashtag here).";
+    let fenced_hashtag_turn = "Ignore code blocks:\n```\n#prompt\n```";
+    write_codex_rollout(
+        &native_codex,
+        "uuid-recipe-1",
+        "/home/alice/work/cinema",
+        &[
+            ("user", opening_prompt),
+            (
+                "agent",
+                "Assistant chatter mentioning #prompt should never appear",
+            ),
+            ("user", tagged_followup),
+            ("user", ordinary_followup),
+            ("user", fenced_hashtag_turn),
+        ],
+    );
+
+    let conn = open_project_database(&db_path).unwrap();
+    seed_session(
+        &conn,
+        "codex:default:uuid-recipe-1",
+        "git:sha256:cinema",
+        "codex",
+        "uuid-recipe-1",
+        "C7",
+        "/home/alice/work/cinema",
+        "/home/alice/work/cinema",
+        "Edo canal benchmark recipe",
+        "2026-11-28T09:05:00Z",
+        native_codex.to_str().unwrap(),
+        &[("user", "fallback")],
+        "Edo canal benchmark recipe",
+    );
+    seed_session_metadata(
+        &conn,
+        "codex:default:uuid-recipe-1",
+        &["gpt-6.1-terra"],
+        &["openai"],
+        "high",
+        "0.145.0",
+        "feat/edo-short",
+        "deadbeef0123456789",
+        "fallback prompt",
+        &[
+            "https://github.com/org/edo/pull/5",
+            "https://example.com/ref?tab=1",
+        ],
+        &["docs/storyboard.md", "~/shots/seed.png"],
+        r#"{"input":500,"output":200,"reasoning":50,"cache":{"read":100,"write":0}}"#,
+        Some(0.0085),
+    );
+    drop(conn);
+
+    // Add session into a Room.
+    let add_out = run_tang(
+        &home,
+        &[
+            "room",
+            "add",
+            "edo-bench",
+            "cinema/C7",
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(add_out.status.success(), "stderr: {}", stderr_str(&add_out));
+
+    // 1. `tang recipe <ROOM>` Markdown output.
+    let room_md_out = run_tang(&home, &["recipe", "edo-bench", "--database", db_arg]);
+    assert!(
+        room_md_out.status.success(),
+        "stderr: {}",
+        stderr_str(&room_md_out)
+    );
+    let md = stdout_str(&room_md_out);
+    assert!(md.contains("# Tang Recreation Card: edo-bench"));
+    assert!(md.contains("- **Room:** `edo-bench`"));
+    assert!(md.contains("- **Handle:** `cinema/C7`"));
+    assert!(md.contains("- **Harness:** `codex` (`0.145.0`)"));
+    assert!(md.contains("### Models & Runtime"));
+    assert!(md.contains("- **Models:** `gpt-6.1-terra`"));
+    assert!(md.contains("- **Providers:** `openai`"));
+    assert!(md.contains("- **Reasoning Effort:** `high`"));
+    assert!(md.contains("### Codebase State"));
+    assert!(md.contains("- **Git Branch:** `feat/edo-short`"));
+    assert!(md.contains("- **Git Commit:** `deadbeef0123456789`"));
+    assert!(md.contains("### Original Prompt"));
+    // Backtick fence must be strictly longer than triple-backticks inside prompt.
+    assert!(
+        md.contains("````text"),
+        "expected 4-backtick safe fence:\n{md}"
+    );
+    assert!(md.contains("API_KEY=[REDACTED:credential]"));
+    assert!(!md.contains("secret_recipe_1"));
+    assert!(!md.contains("<environment_context>"));
+    // Additional #prompt turn included; ordinary, fenced, and assistant turns excluded.
+    assert!(md.contains("#### Additional Tagged Prompts"));
+    assert!(md
+        .contains("Second reusable template #prompt: refine camera pan at ~/work/cinema/shot.png"));
+    assert!(!md.contains("Now tweak the frame rate slightly"));
+    assert!(!md.contains("Ignore code blocks"));
+    assert!(!md.contains("Assistant chatter mentioning #prompt"));
+    assert!(md.contains("### Attachments / Seed Assets"));
+    assert!(md.contains("- `docs/storyboard.md`"));
+    assert!(md.contains("- `~/shots/seed.png`"));
+    assert!(md.contains("### Referenced URLs"));
+    assert!(md.contains("- https://github.com/org/edo/pull/5"));
+    assert!(md.contains("### Footprint"));
+    assert!(md.contains("- **Tokens:** in 500 / out 200 / reasoning 50 / cache r:100 w:0"));
+    assert!(md.contains("- **Cost:** $0.0085"));
+
+    // 2. `tang recipe <HANDLE> --json` (direct positional session handle).
+    let handle_json_out = run_tang(&home, &["recipe", "C7", "--database", db_arg, "--json"]);
+    assert!(
+        handle_json_out.status.success(),
+        "stderr: {}",
+        stderr_str(&handle_json_out)
+    );
+    let rj: Value = serde_json::from_str(&stdout_str(&handle_json_out)).unwrap();
+    assert_eq!(rj["schema_version"], 1);
+    assert_eq!(rj["room"], Value::Null);
+    assert_eq!(rj["recipe_count"], 1);
+    assert_eq!(rj["recipes"][0]["handle"], "cinema/C7");
+    assert_eq!(rj["recipes"][0]["models"], json!(["gpt-6.1-terra"]));
+    assert_eq!(rj["recipes"][0]["git_commit"], "deadbeef0123456789");
+    assert_eq!(
+        rj["recipes"][0]["additional_prompts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(rj["recipes"][0]["cost_usd"], 0.0085);
+
+    // 3. `--out` writes file cleanly and strictly refuses symlink targets.
+    let out_file = dir.path().join("recipe-card.md");
+    let write_out = run_tang(
+        &home,
+        &[
+            "recipe",
+            "--sources",
+            "cinema/C7",
+            "--out",
+            out_file.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(
+        write_out.status.success(),
+        "stderr: {}",
+        stderr_str(&write_out)
+    );
+    assert!(fs::read_to_string(&out_file)
+        .unwrap()
+        .contains("# Tang Recreation Card"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let protected = dir.path().join("protected-recipe.md");
+        fs::write(&protected, "KEEP INTACT").unwrap();
+        let link = dir.path().join("recipe-symlink.md");
+        symlink(&protected, &link).unwrap();
+        let bad = run_tang(
+            &home,
+            &[
+                "recipe",
+                "edo-bench",
+                "--out",
+                link.to_str().unwrap(),
+                "--database",
+                db_arg,
+            ],
+        );
+        assert!(!bad.status.success());
+        assert!(
+            stderr_str(&bad).contains("symlink"),
+            "stderr: {}",
+            stderr_str(&bad)
+        );
+        assert_eq!(fs::read_to_string(&protected).unwrap(), "KEEP INTACT");
+    }
+}
+
+#[test]
+fn wiki_draft_recreation_summary_stays_compatible_with_sync_and_lint() {
+    let dir = TempDir::new("wiki-draft-recreation");
+    let home = dir.path().join("home");
+    let wiki_dir = dir.path().join("wiki");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&wiki_dir).unwrap();
+    fs::write(
+        wiki_dir.join("index.md"),
+        "# Wiki Index\n\n- [[repro-draft|Repro Draft]]\n",
+    )
+    .unwrap();
+
+    let db_path = dir.path().join("index.db");
+    let db_arg = db_path.to_str().unwrap();
+    let conn = open_project_database(&db_path).unwrap();
+    seed_session(
+        &conn,
+        "codex:default:wiki-repro-1",
+        "git:sha256:repro",
+        "codex",
+        "wiki-repro-1",
+        "C1",
+        "/work/repro",
+        "/work/repro",
+        "Reproducible kernel benchmark",
+        "2026-11-28T09:15:00Z",
+        "",
+        &[
+            ("user", "Run benchmark with [[not-a-wikilink]]"),
+            ("agent", "Done."),
+        ],
+        "Reproducible kernel benchmark",
+    );
+    seed_session_metadata(
+        &conn,
+        "codex:default:wiki-repro-1",
+        &["gpt-6.1-terra"],
+        &["openai"],
+        "high",
+        "0.145.0",
+        "main",
+        "9999aaaabbbbcccc",
+        "Run benchmark",
+        &["https://github.com/org/repro/pull/3"],
+        &["docs/[[weird-note]].md", "data/run.csv"],
+        r#"{"input":800,"output":300,"reasoning":0,"cache":{"read":0,"write":0}}"#,
+        Some(0.005),
+    );
+    drop(conn);
+
+    let draft_path = wiki_dir.join("repro-draft.md");
+    let draft_out = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "repro/C1",
+            "--title",
+            "Repro Draft",
+            "--wiki",
+            wiki_dir.to_str().unwrap(),
+            "--out",
+            draft_path.to_str().unwrap(),
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(
+        draft_out.status.success(),
+        "stderr: {}",
+        stderr_str(&draft_out)
+    );
+    let draft_json: Value = serde_json::from_str(&stdout_str(&draft_out)).unwrap();
+    assert_eq!(
+        draft_json["sources"][0]["metadata"]["models"][0],
+        "gpt-6.1-terra"
+    );
+    let draft_md = fs::read_to_string(&draft_path).unwrap();
+    assert!(draft_md.contains("## Recreation Summary"));
+    assert!(draft_md.contains("gpt-6.1-terra"));
+    assert!(draft_md.contains("9999aaaabbbbcccc"));
+    assert!(draft_md.contains("data/run.csv"));
+    assert!(draft_md.contains("https://github.com/org/repro/pull/3"));
+
+    // `tang wiki sync` must parse frontmatter cleanly and keep draft excluded from compiled coverage.
+    let sync_out = run_tang(
+        &home,
+        &[
+            "wiki",
+            "sync",
+            "--wiki",
+            wiki_dir.to_str().unwrap(),
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(
+        sync_out.status.success(),
+        "stderr: {}",
+        stderr_str(&sync_out)
+    );
+    let sync_json: Value = serde_json::from_str(&stdout_str(&sync_out)).unwrap();
+    assert_eq!(sync_json["compiled_refs"], 0);
+    assert_eq!(sync_json["draft_refs"], 1);
+    assert_eq!(sync_json["missing_sources"], 0);
+    assert_eq!(sync_json["unwikified_sessions"], 1);
+
+    // `tang wiki lint` must report 0 errors even with adversarial [[wikilinks]] in metadata/excerpts.
+    let lint_out = run_tang(
+        &home,
+        &[
+            "wiki",
+            "lint",
+            "--wiki",
+            wiki_dir.to_str().unwrap(),
+            "--mode",
+            "karpathy",
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(
+        lint_out.status.success(),
+        "stderr: {}",
+        stderr_str(&lint_out)
+    );
+    let lint_json: Value = serde_json::from_str(&stdout_str(&lint_out)).unwrap();
+    assert_eq!(
+        lint_json["error_count"], 0,
+        "expected 0 lint errors, got: {lint_json}"
+    );
+}

@@ -50,6 +50,7 @@ pub fn run_with(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         "purge" => purge_command(&args[1..], stdout),
         "room" => room_command(&args[1..], stdout),
         "export" => export_command(&args[1..], stdout),
+        "recipe" => recipe_command(&args[1..], stdout),
         "wiki" => wiki_command(&args[1..], stdout),
         "help" => {
             writeln!(stdout, "{HELP}").map_err(io_error)?;
@@ -89,7 +90,8 @@ Usage:
   tang room list [--database PATH] [--json]
   tang room show ROOM [--database PATH] [--json]
   tang room --suggest [--limit N] [--min-cosine F] [--max-clusters N] [--embed-model MODEL] [--database PATH] [--json]
-  tang export bundle (ROOM | --sources TARGET...) [--out PATH] [--database PATH] [--json]
+  tang export bundle (ROOM | --sources TARGET...) [--prompts-only] [--first-prompt] [--out PATH] [--database PATH] [--json]
+  tang recipe (ROOM | --sources TARGET... | TARGET...) [--out PATH] [--database PATH] [--json]
   tang wiki init [--dir PATH | --openclaw | --standalone] [--mode karpathy|obsidian] [--config PATH] [--json]
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
   tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
@@ -1806,10 +1808,24 @@ const EXPORT_HELP: &str = "\
 Tang export commands
 
 Usage:
-  tang export bundle (ROOM | --sources TARGET...) [--out PATH] [--database PATH] [--json]
+  tang export bundle (ROOM | --sources TARGET...) [--prompts-only] [--first-prompt] [--out PATH] [--database PATH] [--json]
 
 Notes:
-  - Emits a deterministic, envelope-stripped, redacted Markdown source bundle.
+  - Emits a deterministic, envelope-stripped, redacted Markdown source bundle with Recreation Metadata.
+  - --prompts-only keeps only user-turn excerpts and strips assistant chatter.
+  - --first-prompt implies --prompts-only and keeps only the first user prompt per source (falling back to session_metadata.first_prompt if needed).
+  - Refuses symlink targets when writing to --out.
+";
+
+const RECIPE_HELP: &str = "\
+Tang recipe command (copy-ready Recreation Cards)
+
+Usage:
+  tang recipe (ROOM | --sources TARGET... | TARGET...) [--out PATH] [--database PATH] [--json]
+
+Notes:
+  - Accepts an existing Room name, --sources TARGET..., or direct positional session target(s) (handle, <wing>/<HANDLE>, or source_id).
+  - Emits copy-ready Markdown Recreation Cards (models, git state, verbatim redacted opening prompt plus any #prompt/#benchmark-prompt turns, attachments, sanitized URLs, tokens/cost) or structured JSON (schema_version: 1).
   - Refuses symlink targets when writing to --out.
 ";
 
@@ -2363,6 +2379,8 @@ struct BundleCliFlags {
     wiki: Option<PathBuf>,
     config: Option<PathBuf>,
     database: Option<PathBuf>,
+    prompts_only: bool,
+    first_prompt: bool,
     force: bool,
     json: bool,
     help: bool,
@@ -2377,6 +2395,10 @@ fn parse_bundle_cli_flags(args: &[String], allow_wiki_opts: bool) -> Result<Bund
             flags.json = true;
         } else if arg == "--help" || arg == "-h" {
             flags.help = true;
+        } else if !allow_wiki_opts && arg == "--prompts-only" {
+            flags.prompts_only = true;
+        } else if !allow_wiki_opts && arg == "--first-prompt" {
+            flags.first_prompt = true;
         } else if arg == "--sources" {
             let mut consumed = 0usize;
             while index + 1 < args.len() && !args[index + 1].starts_with('-') {
@@ -2463,8 +2485,19 @@ fn export_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
                 return Ok(());
             }
             let selection = selection_from_bundle_flags(&flags)?;
+            let excerpt_filter = if flags.first_prompt {
+                crate::rooms::ExcerptFilter::FirstPrompt
+            } else if flags.prompts_only {
+                crate::rooms::ExcerptFilter::PromptsOnly
+            } else {
+                crate::rooms::ExcerptFilter::All
+            };
             let database = flags.database.unwrap_or_else(global_index_path);
-            let bundle = crate::rooms::build_export_bundle(&database, &selection)?;
+            let bundle = crate::rooms::build_export_bundle_with_filter(
+                &database,
+                &selection,
+                excerpt_filter,
+            )?;
             if let Some(ref out_path) = flags.out {
                 crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None, true)?;
             }
@@ -2492,6 +2525,108 @@ fn export_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             format!("Unknown export subcommand '{other}'. Use tang export bundle."),
         )),
     }
+}
+
+#[derive(Default)]
+struct RecipeCliFlags {
+    positionals: Vec<String>,
+    sources: Vec<String>,
+    out: Option<PathBuf>,
+    database: Option<PathBuf>,
+    json: bool,
+    help: bool,
+}
+
+fn parse_recipe_cli_flags(args: &[String]) -> Result<RecipeCliFlags> {
+    let mut flags = RecipeCliFlags::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--json" {
+            flags.json = true;
+        } else if arg == "--help" || arg == "-h" {
+            flags.help = true;
+        } else if arg == "--sources" {
+            let mut consumed = 0usize;
+            while index + 1 < args.len() && !args[index + 1].starts_with('-') {
+                index += 1;
+                flags.sources.push(args[index].clone());
+                consumed += 1;
+            }
+            if consumed == 0 {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "--sources requires at least one session target.",
+                ));
+            }
+        } else if let Some(value) = flag_value(args, &mut index, "--out")? {
+            flags.out = Some(crate::config::expand_tilde(Path::new(&value)));
+        } else if let Some(value) = flag_value(args, &mut index, "--output")? {
+            flags.out = Some(crate::config::expand_tilde(Path::new(&value)));
+        } else if let Some(value) = flag_value(args, &mut index, "--database")? {
+            flags.database = Some(PathBuf::from(value));
+        } else if arg.starts_with('-') {
+            return Err(TangError::new(
+                "unknown-flag",
+                format!("Unknown flag {arg}."),
+            ));
+        } else {
+            flags.positionals.push(arg.clone());
+        }
+        index += 1;
+    }
+    Ok(flags)
+}
+
+fn recipe_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    if args.is_empty() {
+        writeln!(stdout, "{RECIPE_HELP}").map_err(io_error)?;
+        return Ok(());
+    }
+    let flags = parse_recipe_cli_flags(args)?;
+    if flags.help {
+        writeln!(stdout, "{RECIPE_HELP}").map_err(io_error)?;
+        return Ok(());
+    }
+    let selection = match (flags.positionals.is_empty(), flags.sources.is_empty()) {
+        (false, false) => {
+            return Err(TangError::new(
+                "invalid-argument",
+                "Specify either --sources or positional room/targets, not both.",
+            ));
+        }
+        (true, true) => {
+            return Err(TangError::new(
+                "invalid-argument",
+                "Provide a room name, session target(s), or --sources <TARGET...>.",
+            ));
+        }
+        (true, false) => crate::rooms::RecipeSelection::Sources(flags.sources),
+        (false, true) => crate::rooms::RecipeSelection::Auto(flags.positionals),
+    };
+    let database = flags.database.unwrap_or_else(global_index_path);
+    let bundle = crate::rooms::build_recipe(&database, &selection)?;
+    if let Some(ref out_path) = flags.out {
+        crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None, true)?;
+    }
+    if flags.json {
+        writeln!(
+            stdout,
+            "{}",
+            crate::rooms::recipe_json(&bundle, flags.out.as_deref())
+        )
+        .map_err(io_error)?;
+    } else if let Some(ref out_path) = flags.out {
+        write!(
+            stdout,
+            "{}",
+            crate::rooms::render_recipe_confirmation(&bundle, out_path)
+        )
+        .map_err(io_error)?;
+    } else {
+        write!(stdout, "{}", bundle.markdown).map_err(io_error)?;
+    }
+    Ok(())
 }
 
 fn wiki_draft_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {

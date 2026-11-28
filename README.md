@@ -23,11 +23,11 @@ Supported readers: **Codex**, **Grok**, **OpenCode**, **Cursor**, **Claude Code*
 
 Coding-agent context gets scattered fast: an experiment starts in Codex, continues in Grok, and gets scripted in OpenCode across three different repos. Tang keeps one local, redacted memory layer across all of them:
 
-1. **Deterministic indexing & hygiene (`tang index --all`).** Scans every detected local harness store into `~/.tang/index.db`, strips leading host wrappers so titles and snippets show your real prompts, redacts secrets and home paths, and fingerprints each <= 8 KiB capsule.
-2. **Millisecond FTS5 recall (`tang recall`, `tang search`).** Weighted multi-column BM25 (`title > labels/rooms > project > body`) over `porter unicode61` with automatic quoting for hyphenated queries and `--sort recent` when you want the latest decision first. Never opens native logs, never contacts Ollama.
-3. **Cross-project Rooms (`tang room`).** Many-to-many topic bundles keyed by immutable `source_id` across repos and harnesses—so related sessions stay searchable and exportable together without inventing continuation edges.
-4. **Compiled wiki continuity (`tang wiki`, optional).** Point Tang at any Markdown, Obsidian, or OpenClaw wiki folder (`~/.tang/config.toml`), export redacted source bundles (`tang export bundle`), generate deterministic zero-LLM draft scaffolds (`tang wiki draft`), and run pure-Rust staleness sync and linting (`tang wiki sync`, `tang wiki queue`, `tang wiki lint`). `tang wiki sync` never edits your Markdown.
-5. **Opt-in local hybrid recall (`tang index --embed`, `--hybrid`, optional).** Store `nomic-embed-text` vectors from loopback Ollama only (`http://127.0.0.1:11434`) in `capsule_embeddings` to catch paraphrases that pure keyword search misses, or run read-only `tang room --suggest` against Room centroids.
+1. **Deterministic indexing & recreation metadata (`tang index --all`).** Scans every detected local harness store into `~/.tang/index.db`, strips leading host wrappers so titles and snippets show your real prompts, redacts secrets and home paths, extracts recreation metadata (`session_metadata`: models, effort, git branch/commit, sanitized URLs, attachments, tokens/cost where logged), auto-enrolls user turns tagged `#prompt` or `#benchmark-prompt` into the `prompts` / `benchmark-prompts` Rooms, and fingerprints each <= 8 KiB capsule.
+2. **Millisecond FTS5 recall (`tang recall`, `tang search`).** Weighted multi-column BM25 (`title > labels/rooms > project > body`) over `porter unicode61` with automatic quoting for hyphenated queries, `--model SUBSTR` / `--url SUBSTR` recreation filters, and `--sort recent` when you want the latest decision first. Never opens native logs, never contacts Ollama.
+3. **Cross-project Rooms & Recreation Cards (`tang room`, `tang recipe`).** Many-to-many topic bundles keyed by immutable `source_id` across repos and harnesses without inventing continuation edges, plus copy-ready `tang recipe` Recreation Cards and prompt-only bundle exports (`tang export bundle --prompts-only` / `--first-prompt`).
+4. **Compiled wiki continuity (`tang wiki`, optional).** Point Tang at any Markdown, Obsidian, or OpenClaw wiki folder (`~/.tang/config.toml`), export redacted source bundles (`tang export bundle`), generate deterministic zero-LLM draft scaffolds with a Recreation Summary table (`tang wiki draft`), and run pure-Rust staleness sync and linting (`tang wiki sync`, `tang wiki queue`, `tang wiki lint`). `tang wiki sync` never edits your Markdown.
+5. **Opt-in local hybrid recall (`tang index --embed`, `--hybrid`, optional).** Store `nomic-embed-text` vectors from loopback Ollama only (`http://127.0.0.1:11434`) in `capsule_embeddings` to catch paraphrases that pure keyword search misses, or run bounded read-only `tang room --suggest` against Room centroids.
 
 See [`docs/walkthrough.md`](docs/walkthrough.md) for a full end-to-end walkthrough (indexing, weighted recall, Rooms, wiki draft/lint, and FTS5 vs. `--hybrid`).
 
@@ -43,8 +43,9 @@ tang recall "edo" --sort recent
 tang room add edo tools/O3 cinema/G35 workspace/C222
 tang room show edo
 
-# 4. Export a redacted source bundle or deterministic wiki draft scaffold
-tang export bundle edo --out /tmp/edo-bundle.md
+# 4. Extract a copy-ready Recreation Card, prompt-only bundle, or wiki draft scaffold
+tang recipe edo
+tang export bundle edo --prompts-only --out /tmp/edo-prompts.md
 tang wiki init --standalone --dir ~/notes/wiki
 tang wiki draft edo --title "Edo Canal Short" --out ~/notes/wiki/edo-draft.md
 tang wiki sync && tang wiki lint
@@ -64,7 +65,7 @@ cargo build --manifest-path rust/Cargo.toml --release
 cargo test --manifest-path rust/Cargo.toml
 ```
 
-Linux is the tested platform. This tree makes no macOS or Windows claim. Crate/CLI version stays `tang 2.0.0`; "Tang 2.1" names this local-memory increment in prose, not a new semver.
+Linux is the tested platform. This tree makes no macOS or Windows claim. Crate/CLI version stays `tang 2.0.0`; "Tang 2.1" and "Tang 2.2" name these local-memory and reproducibility increments in prose, not new semvers.
 
 ## Commands
 
@@ -73,8 +74,8 @@ Linux is the tested platform. This tree makes no macOS or Windows claim. Crate/C
 | Command | What it does |
 |---|---|
 | `tang index [--all] [--embed]` | Read configured (or all detected) harness stores into `~/.tang/index.db`. Optional `--embed` writes loopback Ollama `nomic-embed-text` vectors without scanning native logs when passed alone |
-| `tang recall [QUERY] [--sort recent] [--hybrid]` | Search the global index with weighted FTS5. Optional `--hybrid` fuses FTS5 with local cosine similarity (RRF; errors if vectors are missing). `--label` and `--category` read `~/.tang/catalog.db` |
-| `tang search QUERY [--sort relevance\|recent]` | Search the global index with snippets and `--directory` / `--harness` / `--health` filters. Does not open native logs |
+| `tang recall [QUERY] [--model SUBSTR] [--url SUBSTR] [--sort recent] [--hybrid]` | Search the global index with weighted FTS5 and optional recreation metadata filters (`--model`, `--url`). Optional `--hybrid` fuses FTS5 with local cosine similarity (RRF; errors if vectors are missing). `--label` and `--category` read `~/.tang/catalog.db` |
+| `tang search [QUERY] [--model SUBSTR] [--url SUBSTR] [--sort relevance\|recent]` | Search the global index with snippets and `--harness` / `--model` / `--url` / `--health` filters. Does not open native logs |
 | `tang browse` / `tang cards` | List indexed sessions or print session cards |
 | `tang title HANDLE TITLE` | Set a custom title (`--clear` restores the previous one) |
 | `tang catalog sync` | Copy redacted capsules into `~/.tang/catalog.db` for `--label` / `--category` recall and cross-directory `tang join` |
@@ -84,9 +85,10 @@ Linux is the tested platform. This tree makes no macOS or Windows claim. Crate/C
 
 | Command | What it does |
 |---|---|
-| `tang room add\|remove\|list\|show` | Manage many-to-many cross-project topic Rooms keyed by `source_id`. Never creates continuation edges |
-| `tang room --suggest` | Read-only centroid alignment, drift flags, and emerging clusters over local embeddings |
-| `tang export bundle (ROOM \| --sources ...)` | Emit a deterministic, redacted Markdown source bundle |
+| `tang room add\|remove\|list\|show` | Manage many-to-many cross-project topic Rooms keyed by `source_id`. User turns tagged `#prompt` or `#benchmark-prompt` auto-enroll into `prompts` / `benchmark-prompts` on index. Never creates continuation edges |
+| `tang room --suggest [--limit N] [--min-cosine F] [--max-clusters N]` | Read-only bounded centroid alignment, drift flags, and complete-linkage emerging clusters over local embeddings (defaults: `--limit 10`, `--min-cosine 0.72`, `--max-clusters 10`) |
+| `tang export bundle (ROOM \| --sources ...) [--prompts-only] [--first-prompt]` | Emit a deterministic, redacted Markdown source bundle with Recreation Metadata. `--prompts-only` strips assistant chatter; `--first-prompt` implies `--prompts-only` and keeps only the opening prompt per source |
+| `tang recipe (ROOM \| --sources TARGET... \| TARGET...) [--out PATH] [--json]` | Emit copy-ready Markdown Recreation Cards (or `schema_version: 1` JSON) with models, git state, verbatim redacted opening prompt + `#prompt`/`#benchmark-prompt` turns, attachments, sanitized URLs, and tokens/cost |
 | `tang wiki init` | Configure a portable Markdown wiki directory (`karpathy` or `obsidian` mode) in `~/.tang/config.toml` |
 | `tang wiki draft (ROOM \| --sources ...)` | Emit a deterministic `status: draft` Markdown scaffold with verified `tang_sources` fingerprints (zero LLM prose) |
 | `tang wiki sync` / `tang wiki queue` | Strictly read-only scan of wiki frontmatter into `wiki_refs`; list stale and unwikified sessions |
@@ -119,7 +121,7 @@ That Multiverse card is live `tang demo --svg --width 120` output (regenerate wi
 
 ## Privacy & Architecture
 
-- **One derived index:** `~/.tang/index.db` (mode `0600`, user-only parent directory where POSIX permissions apply; schema `user_version` 10). `~/.tang/catalog.db` is created only by `tang catalog sync`.
+- **One derived index:** `~/.tang/index.db` (mode `0600`, user-only parent directory where POSIX permissions apply; schema `user_version` 11 with `session_metadata`). `~/.tang/catalog.db` is created only by `tang catalog sync`.
 - **Native logs stay read-only:** Tang never writes to harness transcripts; `tang purge` deletes derived rows only.
 - **Bounded & redacted:** Capsules hold at most 8 KiB of visible text with leading host wrappers stripped and secrets, tokens, and home paths redacted before storage or export.
 - **Zero-daemon default recall:** `tang recall` and `tang search` read SQLite FTS5 only and never contact Ollama or the network. Opt-in embeddings (`tang index --embed`, `tang recall --hybrid`) refuse non-loopback endpoints.

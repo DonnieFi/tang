@@ -11,6 +11,9 @@ use crate::context_pack::UNTRUSTED_NOTICE;
 use crate::envelope::{is_host_envelope, strip_leading_host_envelopes};
 use crate::error::{storage, Result, TangError};
 use crate::index_store::{open_project_database, sync_session_fts};
+use crate::metadata::{
+    extract_auto_prompt_rooms, format_cost_usd, format_token_usage, SessionMetadata, TokenUsage,
+};
 use crate::project::normalize_hint;
 use crate::redact::{redact, ContentKind};
 use crate::timeutil::rfc3339_now;
@@ -87,10 +90,29 @@ pub struct ExportedExcerpt {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExcerptFilter {
+    #[default]
+    All,
+    PromptsOnly,
+    FirstPrompt,
+}
+
+impl ExcerptFilter {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::PromptsOnly => "prompts-only",
+            Self::FirstPrompt => "first-prompt",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExportedSource {
     pub member: RoomMember,
     pub excerpts: Vec<ExportedExcerpt>,
+    pub metadata: SessionMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,12 +121,39 @@ pub enum BundleSelection {
     Sources(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExportBundle {
     pub room: Option<String>,
     pub wings: Vec<String>,
     pub harnesses: Vec<String>,
+    pub excerpt_filter: ExcerptFilter,
     pub sources: Vec<ExportedSource>,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecipeSelection {
+    /// Explicit `--sources TARGET...` (never interpreted as a Room name).
+    Sources(Vec<String>),
+    /// Positional argument(s): a single positional matching an existing Room
+    /// resolves as that Room; otherwise all positionals resolve as session targets.
+    Auto(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecipeCard {
+    pub member: RoomMember,
+    pub metadata: SessionMetadata,
+    pub original_prompt: Option<String>,
+    pub additional_prompts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecipeBundle {
+    pub room: Option<String>,
+    pub wings: Vec<String>,
+    pub harnesses: Vec<String>,
+    pub recipes: Vec<RecipeCard>,
     pub markdown: String,
 }
 
@@ -455,11 +504,21 @@ pub fn show_room(database_path: &Path, room_name: &str) -> Result<RoomDetail> {
 }
 
 /// Load selected sessions (either from a Room or explicit `--sources`) along
-/// with their envelope-stripped, redacted visible excerpts. Shared by
-/// `tang export bundle` and `tang wiki draft`.
+/// with their hydrated recreation metadata and envelope-stripped, redacted
+/// visible excerpts. Shared by `tang export bundle` and `tang wiki draft`.
 pub fn load_bundle_sources(
     database_path: &Path,
     selection: &BundleSelection,
+) -> Result<(Option<String>, Vec<ExportedSource>)> {
+    load_bundle_sources_with_filter(database_path, selection, ExcerptFilter::All)
+}
+
+/// Load selected sessions with an explicit [`ExcerptFilter`] applied to each
+/// source's visible excerpts.
+pub fn load_bundle_sources_with_filter(
+    database_path: &Path,
+    selection: &BundleSelection,
+    filter: ExcerptFilter,
 ) -> Result<(Option<String>, Vec<ExportedSource>)> {
     require_index_database(database_path)?;
     let conn = open_project_readonly(database_path)?;
@@ -467,57 +526,27 @@ pub fn load_bundle_sources(
     let (room_name, raw_rows) = match selection {
         BundleSelection::Room(raw_room) => {
             let room = normalize_room_name(raw_room)?;
-            if !table_exists(&conn, "rooms")? {
-                return Err(TangError::new(
-                    "room-not-found",
-                    format!("Room '{room}' does not exist."),
-                ));
-            }
-            let exists: Option<i64> = conn
-                .query_row("SELECT 1 FROM rooms WHERE name = ?1", [&room], |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(storage)?;
-            if exists.is_none() {
-                return Err(TangError::new(
-                    "room-not-found",
-                    format!("Room '{room}' does not exist."),
-                ));
-            }
-            let rows = load_room_raw_members(&conn, &room, true)?;
-            if rows.is_empty() {
-                return Err(TangError::new(
-                    "empty-room",
-                    format!("Room '{room}' has no member sessions."),
-                ));
-            }
+            let rows = load_existing_room_rows(&conn, &room)?;
             (Some(room), rows)
         }
         BundleSelection::Sources(targets) => {
-            if targets.is_empty() {
-                return Err(TangError::new(
-                    "invalid-argument",
-                    "Provide a room name or at least one target with --sources.",
-                ));
-            }
-            let mut rows = Vec::new();
-            let mut seen = HashSet::new();
-            for target in targets {
-                let row = resolve_session_target(&conn, target)?;
-                if seen.insert(row.source_id.clone()) {
-                    rows.push(row);
-                }
-            }
+            let rows = resolve_target_rows(&conn, targets)?;
             (None, rows)
         }
     };
 
     let members = build_room_members(&conn, &raw_rows)?;
+    let source_ids: Vec<String> = members.iter().map(|m| m.source_id.clone()).collect();
+    let mut metadata_by_id = load_session_metadata_map(&conn, &source_ids)?;
     let mut exported = Vec::with_capacity(members.len());
     for (raw, member) in raw_rows.into_iter().zip(members) {
-        let excerpts = extract_clean_excerpts(&raw);
-        exported.push(ExportedSource { member, excerpts });
+        let metadata = metadata_by_id.remove(&member.source_id).unwrap_or_default();
+        let excerpts = extract_filtered_excerpts(&raw, &metadata, filter);
+        exported.push(ExportedSource {
+            member,
+            excerpts,
+            metadata,
+        });
     }
     Ok((room_name, exported))
 }
@@ -528,17 +557,140 @@ pub fn build_export_bundle(
     database_path: &Path,
     selection: &BundleSelection,
 ) -> Result<ExportBundle> {
-    let (room, sources) = load_bundle_sources(database_path, selection)?;
+    build_export_bundle_with_filter(database_path, selection, ExcerptFilter::All)
+}
+
+/// Build a deterministic, redacted Markdown source bundle with an explicit
+/// [`ExcerptFilter`] (`All`, `PromptsOnly`, or `FirstPrompt`).
+pub fn build_export_bundle_with_filter(
+    database_path: &Path,
+    selection: &BundleSelection,
+    excerpt_filter: ExcerptFilter,
+) -> Result<ExportBundle> {
+    let (room, sources) =
+        load_bundle_sources_with_filter(database_path, selection, excerpt_filter)?;
     let members: Vec<RoomMember> = sources.iter().map(|s| s.member.clone()).collect();
     let (wings, harnesses) = summarize_wings_and_harnesses(&members);
-    let markdown = render_bundle_markdown(room.as_deref(), &wings, &harnesses, &sources);
+    let markdown = render_bundle_markdown(
+        room.as_deref(),
+        &wings,
+        &harnesses,
+        excerpt_filter,
+        &sources,
+    );
     Ok(ExportBundle {
         room,
         wings,
         harnesses,
+        excerpt_filter,
         sources,
         markdown,
     })
+}
+
+/// Build copy-ready Recreation Card(s) for a Room or one or more session targets.
+pub fn build_recipe(database_path: &Path, selection: &RecipeSelection) -> Result<RecipeBundle> {
+    require_index_database(database_path)?;
+    let conn = open_project_readonly(database_path)?;
+
+    let (room, raw_rows) = match selection {
+        RecipeSelection::Sources(targets) => (None, resolve_target_rows(&conn, targets)?),
+        RecipeSelection::Auto(args) => {
+            if args.is_empty() {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "Provide a room name, session target(s), or --sources <TARGET...>.",
+                ));
+            }
+            if args.len() == 1 {
+                if let Ok(room_slug) = normalize_room_name(&args[0]) {
+                    if room_exists(&conn, &room_slug)? {
+                        let rows = load_existing_room_rows(&conn, &room_slug)?;
+                        (Some(room_slug), rows)
+                    } else {
+                        (None, resolve_target_rows(&conn, args)?)
+                    }
+                } else {
+                    (None, resolve_target_rows(&conn, args)?)
+                }
+            } else {
+                (None, resolve_target_rows(&conn, args)?)
+            }
+        }
+    };
+
+    let members = build_room_members(&conn, &raw_rows)?;
+    let source_ids: Vec<String> = members.iter().map(|m| m.source_id.clone()).collect();
+    let mut metadata_by_id = load_session_metadata_map(&conn, &source_ids)?;
+    let (wings, harnesses) = summarize_wings_and_harnesses(&members);
+
+    let mut recipes = Vec::with_capacity(members.len());
+    for (raw, member) in raw_rows.into_iter().zip(members) {
+        let metadata = metadata_by_id.remove(&member.source_id).unwrap_or_default();
+        let (original_prompt, additional_prompts) = extract_recipe_prompts(&raw, &metadata);
+        recipes.push(RecipeCard {
+            member,
+            metadata,
+            original_prompt,
+            additional_prompts,
+        });
+    }
+    let markdown = render_recipe_markdown(room.as_deref(), &wings, &harnesses, &recipes);
+    Ok(RecipeBundle {
+        room,
+        wings,
+        harnesses,
+        recipes,
+        markdown,
+    })
+}
+
+fn room_exists(conn: &Connection, room: &str) -> Result<bool> {
+    if !table_exists(conn, "rooms")? {
+        return Ok(false);
+    }
+    let exists: Option<i64> = conn
+        .query_row("SELECT 1 FROM rooms WHERE name = ?1", [room], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(storage)?;
+    Ok(exists.is_some())
+}
+
+fn load_existing_room_rows(conn: &Connection, room: &str) -> Result<Vec<RawSessionRow>> {
+    if !room_exists(conn, room)? {
+        return Err(TangError::new(
+            "room-not-found",
+            format!("Room '{room}' does not exist."),
+        ));
+    }
+    let rows = load_room_raw_members(conn, room, true)?;
+    if rows.is_empty() {
+        return Err(TangError::new(
+            "empty-room",
+            format!("Room '{room}' has no member sessions."),
+        ));
+    }
+    Ok(rows)
+}
+
+fn resolve_target_rows(conn: &Connection, targets: &[String]) -> Result<Vec<RawSessionRow>> {
+    if targets.is_empty() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "Provide a room name or at least one target with --sources.",
+        ));
+    }
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for target in targets {
+        let row = resolve_session_target(conn, target)?;
+        if seen.insert(row.source_id.clone()) {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
 }
 
 /// Write `content` to `path`, strictly refusing symlink targets (and any
@@ -916,28 +1068,199 @@ pub(crate) fn safe_markdown_fence(text: &str) -> String {
     "`".repeat(longest.saturating_add(1).max(3))
 }
 
-fn extract_clean_excerpts(raw: &RawSessionRow) -> Vec<ExportedExcerpt> {
-    let raw_turns: Vec<(String, String)> =
-        crate::context_pack::reread_native_turns(&raw.adapter, &raw.source_id, &raw.locator)
-            .unwrap_or_else(|| stored_capsule_turns(raw.content_json.as_deref()));
+fn load_raw_turns(raw: &RawSessionRow) -> Vec<(String, String)> {
+    crate::context_pack::reread_native_turns(&raw.adapter, &raw.source_id, &raw.locator)
+        .unwrap_or_else(|| stored_capsule_turns(raw.content_json.as_deref()))
+}
 
+fn extract_filtered_excerpts(
+    raw: &RawSessionRow,
+    metadata: &SessionMetadata,
+    filter: ExcerptFilter,
+) -> Vec<ExportedExcerpt> {
+    let raw_turns = load_raw_turns(raw);
     let mut excerpts = Vec::new();
     for (role, text) in raw_turns {
         if excerpts.len() >= MAX_EXCERPTS_PER_SESSION {
             break;
         }
+        if matches!(
+            filter,
+            ExcerptFilter::PromptsOnly | ExcerptFilter::FirstPrompt
+        ) && !role.trim().eq_ignore_ascii_case("user")
+        {
+            continue;
+        }
         let Some((clean_role, clean_text)) = clean_exported_excerpt(&raw.adapter, &role, &text)
         else {
             continue;
         };
+        if matches!(
+            filter,
+            ExcerptFilter::PromptsOnly | ExcerptFilter::FirstPrompt
+        ) && !clean_role.eq_ignore_ascii_case("user")
+        {
+            continue;
+        }
         let ordinal = u32::try_from(excerpts.len().saturating_add(1)).unwrap_or(u32::MAX);
         excerpts.push(ExportedExcerpt {
             ordinal,
             role: clean_role,
             text: clean_text,
         });
+        if filter == ExcerptFilter::FirstPrompt {
+            return excerpts;
+        }
+    }
+    if filter == ExcerptFilter::FirstPrompt && excerpts.is_empty() {
+        if let Some(fp) = metadata.first_prompt.as_deref() {
+            if let Some((clean_role, clean_text)) = clean_exported_excerpt(&raw.adapter, "user", fp)
+            {
+                excerpts.push(ExportedExcerpt {
+                    ordinal: 1,
+                    role: clean_role,
+                    text: clean_text,
+                });
+            }
+        }
     }
     excerpts
+}
+
+fn extract_recipe_prompts(
+    raw: &RawSessionRow,
+    metadata: &SessionMetadata,
+) -> (Option<String>, Vec<String>) {
+    let raw_turns = load_raw_turns(raw);
+    let mut original_prompt: Option<String> = None;
+    let mut additional_prompts: Vec<String> = Vec::new();
+    for (role, text) in raw_turns {
+        if !role.trim().eq_ignore_ascii_case("user") {
+            continue;
+        }
+        let Some((clean_role, clean_text)) = clean_exported_excerpt(&raw.adapter, &role, &text)
+        else {
+            continue;
+        };
+        if !clean_role.eq_ignore_ascii_case("user") {
+            continue;
+        }
+        if original_prompt.is_none() {
+            original_prompt = Some(clean_text);
+        } else if additional_prompts.len() < MAX_EXCERPTS_PER_SESSION
+            && !extract_auto_prompt_rooms(&[("user".to_string(), clean_text.clone())]).is_empty()
+        {
+            additional_prompts.push(clean_text);
+        }
+    }
+    if original_prompt.is_none() {
+        if let Some(fp) = metadata.first_prompt.as_deref() {
+            if let Some((_, clean_text)) = clean_exported_excerpt(&raw.adapter, "user", fp) {
+                original_prompt = Some(clean_text);
+            }
+        }
+    }
+    (original_prompt, additional_prompts)
+}
+
+fn load_session_metadata_map(
+    conn: &Connection,
+    source_ids: &[String],
+) -> Result<HashMap<String, SessionMetadata>> {
+    let mut out = HashMap::new();
+    if source_ids.is_empty() || !table_exists(conn, "session_metadata")? {
+        return Ok(out);
+    }
+    for chunk in source_ids.chunks(400) {
+        let placeholders = (1..=chunk.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT source_id,
+                    COALESCE(models_json, '[]'),
+                    COALESCE(providers_json, '[]'),
+                    COALESCE(reasoning_effort, ''),
+                    COALESCE(harness_version, ''),
+                    COALESCE(git_branch, ''),
+                    COALESCE(git_commit, ''),
+                    COALESCE(first_prompt, ''),
+                    COALESCE(urls_json, '[]'),
+                    COALESCE(attachments_json, '[]'),
+                    COALESCE(tokens_json, '{{}}'),
+                    cost_usd
+             FROM session_metadata
+             WHERE source_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(storage)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<f64>>(11)?,
+                ))
+            })
+            .map_err(storage)?;
+        for item in rows {
+            let (
+                source_id,
+                models_json,
+                providers_json,
+                reasoning_effort,
+                harness_version,
+                git_branch,
+                git_commit,
+                first_prompt,
+                urls_json,
+                attachments_json,
+                tokens_json,
+                cost_usd,
+            ) = item.map_err(storage)?;
+            let mut meta = SessionMetadata {
+                models: parse_string_vec_json(&models_json),
+                providers: parse_string_vec_json(&providers_json),
+                reasoning_effort: non_empty_opt(&reasoning_effort),
+                harness_version: non_empty_opt(&harness_version),
+                git_branch: non_empty_opt(&git_branch),
+                git_commit: non_empty_opt(&git_commit),
+                first_prompt: non_empty_opt(&first_prompt)
+                    .map(|p| redact(&p, ContentKind::VisibleText)),
+                urls: parse_string_vec_json(&urls_json),
+                attachments: parse_string_vec_json(&attachments_json),
+                tokens: serde_json::from_str::<Value>(&tokens_json)
+                    .ok()
+                    .and_then(|v| TokenUsage::from_json(&v)),
+                cost_usd: cost_usd.filter(|v| v.is_finite()),
+                auto_rooms: Vec::new(),
+            };
+            meta.normalize();
+            out.insert(source_id, meta);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_string_vec_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn non_empty_opt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn stored_capsule_turns(content_json: Option<&str>) -> Vec<(String, String)> {
@@ -1556,6 +1879,7 @@ fn render_bundle_markdown(
     room: Option<&str>,
     wings: &[String],
     harnesses: &[String],
+    excerpt_filter: ExcerptFilter,
     sources: &[ExportedSource],
 ) -> String {
     let mut lines = Vec::new();
@@ -1571,6 +1895,9 @@ fn render_bundle_markdown(
         lines.push(format!("- **Room:** `{name}`"));
     }
     lines.push(format!("- **Sources:** {}", sources.len()));
+    if excerpt_filter != ExcerptFilter::All {
+        lines.push(format!("- **Filter:** `{}`", excerpt_filter.as_str()));
+    }
     if !wings.is_empty() {
         lines.push(format!("- **Wings:** {}", wings.join(", ")));
     }
@@ -1614,6 +1941,7 @@ fn render_bundle_markdown(
             "- **Capsule Fingerprint:** `{}`",
             m.capsule_fingerprint
         ));
+        append_recreation_metadata_lines(&mut lines, &src.metadata);
 
         if src.excerpts.is_empty() {
             lines.push(String::new());
@@ -1635,6 +1963,256 @@ fn render_bundle_markdown(
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+fn append_recreation_metadata_lines(lines: &mut Vec<String>, meta: &SessionMetadata) {
+    if !meta.models.is_empty() {
+        let joined = meta
+            .models
+            .iter()
+            .map(|m| format!("`{}`", escape_inline_code(m)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **Models:** {joined}"));
+    }
+    if !meta.providers.is_empty() {
+        let joined = meta
+            .providers
+            .iter()
+            .map(|p| format!("`{}`", escape_inline_code(p)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **Providers:** {joined}"));
+    }
+    if let Some(effort) = meta.reasoning_effort.as_deref() {
+        lines.push(format!("- **Effort:** `{}`", escape_inline_code(effort)));
+    }
+    if let Some(version) = meta.harness_version.as_deref() {
+        lines.push(format!(
+            "- **Harness Version:** `{}`",
+            escape_inline_code(version)
+        ));
+    }
+    match (meta.git_branch.as_deref(), meta.git_commit.as_deref()) {
+        (Some(branch), Some(commit)) => {
+            lines.push(format!(
+                "- **Git:** `{}` @ `{}`",
+                escape_inline_code(branch),
+                escape_inline_code(commit)
+            ));
+        }
+        (Some(branch), None) => {
+            lines.push(format!("- **Git:** `{}`", escape_inline_code(branch)));
+        }
+        (None, Some(commit)) => {
+            lines.push(format!("- **Git:** `{}`", escape_inline_code(commit)));
+        }
+        (None, None) => {}
+    }
+    if !meta.attachments.is_empty() {
+        let joined = meta
+            .attachments
+            .iter()
+            .map(|a| format!("`{}`", escape_inline_code(a)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **Attachments:** {joined}"));
+    }
+    if !meta.urls.is_empty() {
+        let joined = meta
+            .urls
+            .iter()
+            .map(|u| format!("`{}`", escape_inline_code(u)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **URLs:** {joined}"));
+    }
+    if let Some(footprint) = format_tokens_and_cost(meta.tokens.as_ref(), meta.cost_usd) {
+        lines.push(format!("- **Tokens/Cost:** {footprint}"));
+    }
+}
+
+fn format_tokens_and_cost(tokens: Option<&TokenUsage>, cost_usd: Option<f64>) -> Option<String> {
+    match (tokens, cost_usd) {
+        (Some(usage), Some(cost)) => Some(format!(
+            "{} ({})",
+            format_token_usage(usage),
+            format_cost_usd(cost)
+        )),
+        (Some(usage), None) => Some(format_token_usage(usage)),
+        (None, Some(cost)) => Some(format_cost_usd(cost)),
+        (None, None) => None,
+    }
+}
+
+fn render_recipe_markdown(
+    room: Option<&str>,
+    wings: &[String],
+    harnesses: &[String],
+    recipes: &[RecipeCard],
+) -> String {
+    let mut lines = Vec::new();
+    let heading = match room {
+        Some(name) => format!("# Tang Recreation Card: {name}"),
+        None => "# Tang Recreation Card".to_string(),
+    };
+    lines.push(heading);
+    lines.push(String::new());
+    lines.push(format!("> {UNTRUSTED_NOTICE}"));
+    lines.push(String::new());
+    if let Some(name) = room {
+        lines.push(format!("- **Room:** `{name}`"));
+    }
+    lines.push(format!("- **Sources:** {}", recipes.len()));
+    if !wings.is_empty() {
+        lines.push(format!("- **Wings:** {}", wings.join(", ")));
+    }
+    if !harnesses.is_empty() {
+        lines.push(format!("- **Harnesses:** {}", harnesses.join(", ")));
+    }
+
+    for card in recipes {
+        let m = &card.member;
+        let meta = &card.metadata;
+        lines.push(String::new());
+        lines.push(format!("## {} — {}", m.project_qualified_handle, m.title));
+        lines.push(String::new());
+        lines.push(format!("- **Title:** {}", m.title));
+        lines.push(format!(
+            "- **Handle:** `{}`",
+            escape_inline_code(&m.project_qualified_handle)
+        ));
+        let harness_line = match meta.harness_version.as_deref() {
+            Some(ver) => format!(
+                "`{}` (`{}`)",
+                escape_inline_code(&m.harness),
+                escape_inline_code(ver)
+            ),
+            None => format!("`{}`", escape_inline_code(&m.harness)),
+        };
+        lines.push(format!("- **Harness:** {harness_line}"));
+        lines.push(format!("- **Wing:** `{}`", escape_inline_code(&m.wing)));
+        lines.push(format!(
+            "- **Updated:** `{}`",
+            escape_inline_code(&m.updated_at)
+        ));
+        lines.push(format!(
+            "- **Source ID:** `{}`",
+            escape_inline_code(&m.source_id)
+        ));
+        lines.push(format!(
+            "- **Capsule Fingerprint:** `{}`",
+            escape_inline_code(&m.capsule_fingerprint)
+        ));
+
+        if !meta.models.is_empty() || !meta.providers.is_empty() || meta.reasoning_effort.is_some()
+        {
+            lines.push(String::new());
+            lines.push("### Models & Runtime".to_string());
+            lines.push(String::new());
+            if !meta.models.is_empty() {
+                let models = meta
+                    .models
+                    .iter()
+                    .map(|model| format!("`{}`", escape_inline_code(model)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("- **Models:** {models}"));
+            }
+            if !meta.providers.is_empty() {
+                let providers = meta
+                    .providers
+                    .iter()
+                    .map(|prov| format!("`{}`", escape_inline_code(prov)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("- **Providers:** {providers}"));
+            }
+            if let Some(effort) = meta.reasoning_effort.as_deref() {
+                lines.push(format!(
+                    "- **Reasoning Effort:** `{}`",
+                    escape_inline_code(effort)
+                ));
+            }
+        }
+
+        if meta.git_branch.is_some() || meta.git_commit.is_some() {
+            lines.push(String::new());
+            lines.push("### Codebase State".to_string());
+            lines.push(String::new());
+            if let Some(branch) = meta.git_branch.as_deref() {
+                lines.push(format!(
+                    "- **Git Branch:** `{}`",
+                    escape_inline_code(branch)
+                ));
+            }
+            if let Some(commit) = meta.git_commit.as_deref() {
+                lines.push(format!(
+                    "- **Git Commit:** `{}`",
+                    escape_inline_code(commit)
+                ));
+            }
+        }
+
+        lines.push(String::new());
+        lines.push("### Original Prompt".to_string());
+        lines.push(String::new());
+        if let Some(prompt) = card.original_prompt.as_deref() {
+            let fence = safe_markdown_fence(prompt);
+            lines.push(format!("{fence}text"));
+            lines.push(prompt.to_string());
+            lines.push(fence);
+        } else {
+            lines.push("_No user prompt recorded._".to_string());
+        }
+        if !card.additional_prompts.is_empty() {
+            lines.push(String::new());
+            lines.push("#### Additional Tagged Prompts".to_string());
+            for prompt in &card.additional_prompts {
+                lines.push(String::new());
+                let fence = safe_markdown_fence(prompt);
+                lines.push(format!("{fence}text"));
+                lines.push(prompt.clone());
+                lines.push(fence);
+            }
+        }
+
+        if !meta.attachments.is_empty() {
+            lines.push(String::new());
+            lines.push("### Attachments / Seed Assets".to_string());
+            lines.push(String::new());
+            for item in &meta.attachments {
+                lines.push(format!("- `{}`", escape_inline_code(item)));
+            }
+        }
+
+        if !meta.urls.is_empty() {
+            lines.push(String::new());
+            lines.push("### Referenced URLs".to_string());
+            lines.push(String::new());
+            for url in &meta.urls {
+                lines.push(format!("- {}", url.replace("[[", "[\\[")));
+            }
+        }
+
+        if meta.tokens.is_some() || meta.cost_usd.is_some() {
+            lines.push(String::new());
+            lines.push("### Footprint".to_string());
+            lines.push(String::new());
+            if let Some(usage) = meta.tokens.as_ref() {
+                lines.push(format!("- **Tokens:** {}", format_token_usage(usage)));
+            }
+            if let Some(cost) = meta.cost_usd {
+                lines.push(format!("- **Cost:** {}", format_cost_usd(cost)));
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn escape_inline_code(text: &str) -> String {
+    text.replace('`', "'").replace("[[", "[\\[")
 }
 
 fn escape_table_cell(text: &str) -> String {
@@ -1869,6 +2447,7 @@ pub fn export_bundle_json(bundle: &ExportBundle, out_path: Option<&Path>) -> Str
                 json!(src.member.project_qualified_handle),
             );
             map.insert("harness".to_string(), json!(src.member.harness));
+            map.insert("metadata".to_string(), src.metadata.to_json());
             map.insert("raw_handle".to_string(), json!(src.member.handle));
             map.insert("source_id".to_string(), json!(src.member.source_id));
             map.insert("title".to_string(), json!(src.member.title));
@@ -1878,6 +2457,7 @@ pub fn export_bundle_json(bundle: &ExportBundle, out_path: Option<&Path>) -> Str
         })
         .collect();
     compact(&json!({
+        "excerpt_filter": bundle.excerpt_filter.as_str(),
         "harnesses": bundle.harnesses,
         "markdown": bundle.markdown,
         "output_path": out_path.map(|p| p.display().to_string()),
@@ -1885,6 +2465,58 @@ pub fn export_bundle_json(bundle: &ExportBundle, out_path: Option<&Path>) -> Str
         "schema_version": 1,
         "source_count": bundle.sources.len(),
         "sources": sources,
+        "wings": bundle.wings,
+    }))
+}
+
+pub fn render_recipe_confirmation(bundle: &RecipeBundle, out_path: &Path) -> String {
+    format!(
+        "Wrote recreation card ({} source(s)) to {}.\n",
+        bundle.recipes.len(),
+        out_path.display()
+    )
+}
+
+pub fn recipe_json(bundle: &RecipeBundle, out_path: Option<&Path>) -> String {
+    let recipes: Vec<Value> = bundle
+        .recipes
+        .iter()
+        .map(|card| {
+            let m = &card.member;
+            let meta = &card.metadata;
+            json!({
+                "additional_prompts": card.additional_prompts,
+                "attachments": meta.attachments,
+                "capsule_fingerprint": m.capsule_fingerprint,
+                "cost_usd": meta.cost_usd,
+                "git_branch": meta.git_branch,
+                "git_commit": meta.git_commit,
+                "handle": m.project_qualified_handle,
+                "harness": m.harness,
+                "harness_version": meta.harness_version,
+                "metadata": meta.to_json(),
+                "models": meta.models,
+                "original_prompt": card.original_prompt,
+                "providers": meta.providers,
+                "raw_handle": m.handle,
+                "reasoning_effort": meta.reasoning_effort,
+                "source_id": m.source_id,
+                "title": m.title,
+                "tokens": meta.tokens.as_ref().map(TokenUsage::to_json),
+                "updated_at": m.updated_at,
+                "urls": meta.urls,
+                "wing": m.wing,
+            })
+        })
+        .collect();
+    compact(&json!({
+        "harnesses": bundle.harnesses,
+        "markdown": bundle.markdown,
+        "output_path": out_path.map(|p| p.display().to_string()),
+        "recipe_count": bundle.recipes.len(),
+        "recipes": recipes,
+        "room": bundle.room,
+        "schema_version": 1,
         "wings": bundle.wings,
     }))
 }
