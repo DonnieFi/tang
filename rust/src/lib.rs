@@ -33,6 +33,7 @@ pub mod stats;
 pub mod summary;
 pub mod timeutil;
 pub mod titles;
+pub mod wiki;
 
 pub use cli::run_with;
 pub use error::{Result, TangError};

@@ -48,6 +48,7 @@ pub fn run_with(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         "skill" => skill_command(&args[1..], stdout),
         "demo" => demo_command(&args[1..], stdout),
         "purge" => purge_command(&args[1..], stdout),
+        "wiki" => wiki_command(&args[1..], stdout),
         "help" => {
             writeln!(stdout, "{HELP}").map_err(io_error)?;
             Ok(())
@@ -81,6 +82,10 @@ Usage:
   tang continuity
   tang skill install codex|claude|opencode [--force]
   tang stats [--catalog PATH]
+  tang wiki init [--dir PATH | --openclaw | --standalone] [--mode karpathy|obsidian] [--config PATH] [--json]
+  tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
+  tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
+  tang wiki lint [--wiki DIR] [--mode karpathy|obsidian] [--strict-orphans] [--database PATH] [--config PATH] [--json]
   tang purge --all --yes
 
 Recall searches the global catalog and does not open native logs. Search reads
@@ -1473,6 +1478,262 @@ fn recall_json(query: Option<&str>, hits: &[RecallHit]) -> String {
         "results": results,
         "schema_version": 1,
     }))
+}
+
+const WIKI_HELP: &str = "\
+Tang wiki commands
+
+Usage:
+  tang wiki init [--dir PATH | --openclaw | --standalone] [--mode karpathy|obsidian] [--config PATH] [--json]
+  tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
+  tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
+  tang wiki lint [--wiki DIR] [--mode karpathy|obsidian] [--strict-orphans] [--database PATH] [--config PATH] [--json]
+
+Notes:
+  - `tang wiki sync` and `tang wiki lint` are strictly read-only on wiki Markdown files.
+  - `tang wiki init` updates [wiki] in ~/.tang/config.toml while preserving [project_aliases].
+";
+
+#[derive(Default)]
+struct WikiFlags {
+    dir: Option<PathBuf>,
+    wiki: Option<PathBuf>,
+    openclaw: bool,
+    openclaw_home: Option<PathBuf>,
+    standalone: bool,
+    mode: Option<crate::config::WikiMode>,
+    config: Option<PathBuf>,
+    database: Option<PathBuf>,
+    limit: Option<usize>,
+    project: Option<String>,
+    strict_orphans: bool,
+    json: bool,
+    help: bool,
+}
+
+fn parse_wiki_flags(args: &[String]) -> Result<WikiFlags> {
+    let mut flags = WikiFlags::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--json" {
+            flags.json = true;
+        } else if arg == "--openclaw" {
+            flags.openclaw = true;
+        } else if arg == "--standalone" {
+            flags.standalone = true;
+        } else if arg == "--strict-orphans" {
+            flags.strict_orphans = true;
+        } else if arg == "--help" || arg == "-h" {
+            flags.help = true;
+        } else if let Some(value) = flag_value(args, &mut index, "--dir")? {
+            flags.dir = Some(PathBuf::from(value));
+        } else if let Some(value) = flag_value(args, &mut index, "--wiki")? {
+            flags.wiki = Some(PathBuf::from(value));
+        } else if let Some(value) = flag_value(args, &mut index, "--openclaw-home")? {
+            flags.openclaw_home = Some(PathBuf::from(value));
+        } else if let Some(value) = flag_value(args, &mut index, "--mode")? {
+            flags.mode = Some(crate::config::WikiMode::parse(&value)?);
+        } else if let Some(value) = flag_value(args, &mut index, "--config")? {
+            flags.config = Some(PathBuf::from(value));
+        } else if let Some(value) = flag_value(args, &mut index, "--database")? {
+            flags.database = Some(PathBuf::from(value));
+        } else if let Some(value) = flag_value(args, &mut index, "--project")? {
+            flags.project = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--limit")? {
+            let parsed: usize = value.parse().map_err(|_| {
+                TangError::new("invalid-limit", "--limit must be a positive integer.")
+            })?;
+            if parsed == 0 {
+                return Err(TangError::new(
+                    "invalid-limit",
+                    "--limit must be at least 1.",
+                ));
+            }
+            flags.limit = Some(parsed);
+        } else if arg.starts_with('-') {
+            return Err(TangError::new(
+                "unknown-flag",
+                format!("Unknown flag {arg}."),
+            ));
+        } else {
+            return Err(TangError::new(
+                "unexpected-argument",
+                format!("Unexpected argument {arg}."),
+            ));
+        }
+        index += 1;
+    }
+    Ok(flags)
+}
+
+fn wiki_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        writeln!(stdout, "{WIKI_HELP}").map_err(io_error)?;
+        return Ok(());
+    };
+    match sub {
+        "--help" | "-h" | "help" => {
+            writeln!(stdout, "{WIKI_HELP}").map_err(io_error)?;
+            Ok(())
+        }
+        "init" => wiki_init_command(&args[1..], stdout),
+        "sync" => wiki_sync_command(&args[1..], stdout),
+        "queue" => wiki_queue_command(&args[1..], stdout),
+        "lint" => wiki_lint_command(&args[1..], stdout),
+        other => Err(TangError::new(
+            "unknown-command",
+            format!("Unknown wiki subcommand '{other}'. Use tang wiki init|sync|queue|lint."),
+        )),
+    }
+}
+
+fn wiki_init_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let flags = parse_wiki_flags(args)?;
+    if flags.help {
+        writeln!(stdout, "{WIKI_HELP}").map_err(io_error)?;
+        return Ok(());
+    }
+    if flags.dir.is_some() && flags.wiki.is_some() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "Specify either --dir or --wiki, not both.",
+        ));
+    }
+    let dir_arg = flags.dir.or(flags.wiki);
+    if flags.openclaw && (flags.standalone || dir_arg.is_some()) {
+        return Err(TangError::new(
+            "invalid-argument",
+            "--openclaw cannot be combined with --standalone or --dir.",
+        ));
+    }
+
+    let config_path = flags.config.unwrap_or_else(crate::config::config_path);
+
+    let (target, mode) = if flags.openclaw {
+        (
+            crate::wiki::WikiInitTarget::OpenClaw {
+                openclaw_home: flags.openclaw_home,
+            },
+            flags.mode.unwrap_or_default(),
+        )
+    } else if flags.standalone {
+        (
+            crate::wiki::WikiInitTarget::Standalone(dir_arg),
+            flags.mode.unwrap_or_default(),
+        )
+    } else if let Some(existing_dir) = dir_arg {
+        (
+            crate::wiki::WikiInitTarget::Existing(existing_dir),
+            flags.mode.unwrap_or_default(),
+        )
+    } else if std::io::stdin().is_terminal() {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut stderr = std::io::stderr();
+        crate::wiki::prompt_wiki_init(&mut reader, &mut stderr, &home_dir(), flags.mode)?
+    } else {
+        return Err(TangError::new(
+            "invalid-argument",
+            "Non-interactive `tang wiki init` requires one of --dir <PATH>, --openclaw, or --standalone.",
+        ));
+    };
+
+    let result = crate::wiki::init_wiki(&crate::wiki::WikiInitOptions {
+        target,
+        mode,
+        config_path,
+    })?;
+
+    if flags.json {
+        writeln!(stdout, "{}", crate::wiki::init_json(&result)).map_err(io_error)?;
+    } else {
+        write!(stdout, "{}", crate::wiki::render_init(&result)).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn wiki_sync_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    let flags = parse_wiki_flags(args)?;
+    if flags.help {
+        writeln!(stdout, "{WIKI_HELP}").map_err(io_error)?;
+        return Ok(());
+    }
+    let cfg_path = flags.config.unwrap_or_else(crate::config::config_path);
+    let config = crate::config::load_config_from(&cfg_path);
+    let override_dir = flags.wiki.or(flags.dir);
+    let wiki_dir = crate::wiki::resolve_wiki_dir(override_dir.as_deref(), &config)?;
+    let database = flags.database.unwrap_or_else(global_index_path);
+
+    let report = crate::wiki::sync_wiki(&wiki_dir, &database)?;
+    if flags.json {
+        writeln!(stdout, "{}", crate::wiki::sync_json(&report)).map_err(io_error)?;
+    } else {
+        write!(stdout, "{}", crate::wiki::render_sync(&report)).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn wiki_queue_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    let flags = parse_wiki_flags(args)?;
+    if flags.help {
+        writeln!(stdout, "{WIKI_HELP}").map_err(io_error)?;
+        return Ok(());
+    }
+    let cfg_path = flags.config.unwrap_or_else(crate::config::config_path);
+    let config = crate::config::load_config_from(&cfg_path);
+    let wiki_dir = flags
+        .wiki
+        .or(flags.dir)
+        .or(config.wiki.dir)
+        .map(|p| crate::config::expand_tilde(&p));
+    let database = flags.database.unwrap_or_else(global_index_path);
+
+    let report =
+        crate::wiki::wiki_queue(&database, wiki_dir, flags.limit, flags.project.as_deref())?;
+    if flags.json {
+        writeln!(stdout, "{}", crate::wiki::queue_json(&report)).map_err(io_error)?;
+    } else {
+        write!(stdout, "{}", crate::wiki::render_queue(&report)).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn wiki_lint_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    let flags = parse_wiki_flags(args)?;
+    if flags.help {
+        writeln!(stdout, "{WIKI_HELP}").map_err(io_error)?;
+        return Ok(());
+    }
+    let cfg_path = flags.config.unwrap_or_else(crate::config::config_path);
+    let config = crate::config::load_config_from(&cfg_path);
+    let override_dir = flags.wiki.or(flags.dir);
+    let wiki_dir = crate::wiki::resolve_wiki_dir(override_dir.as_deref(), &config)?;
+    let mode = crate::wiki::resolve_wiki_mode(flags.mode, &config);
+    let database_explicit = flags.database.is_some();
+    let database_path = flags.database.unwrap_or_else(global_index_path);
+
+    let report = crate::wiki::lint_wiki(&crate::wiki::WikiLintOptions {
+        wiki_dir,
+        mode,
+        strict_orphans: flags.strict_orphans,
+        database_path,
+        database_explicit,
+    })?;
+    if flags.json {
+        writeln!(stdout, "{}", crate::wiki::lint_json(&report)).map_err(io_error)?;
+    } else {
+        write!(stdout, "{}", crate::wiki::render_lint(&report)).map_err(io_error)?;
+    }
+    if crate::wiki::lint_failed(&report) {
+        return Err(TangError::new(
+            "wiki-lint",
+            format!("Wiki lint found {} error(s).", report.error_count),
+        ));
+    }
+    Ok(())
 }
 
 fn compact(value: &Value) -> String {
