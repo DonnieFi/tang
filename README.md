@@ -6,11 +6,11 @@
 
 **Keep the blade, switch the handle.**
 
-**Continue one coding agent's work inside another, with the original sources cited.**
+**Local cross-harness memory for coding agents, with the original sources cited.**
 
-Tang is a local Rust CLI. It indexes coding-agent sessions, searches them, and records only the continuations you confirm. The Multiverse Map is that confirmed graph.
+Tang is a single local Rust CLI that indexes your coding-agent history into one SQLite database (`~/.tang/index.db`) so you can search past work in milliseconds, group cross-project topics into Rooms, track a Markdown wiki for staleness, and hand off work across tools—without ever modifying native logs.
 
-Supported readers: Codex, Grok, OpenCode, Cursor, Claude Code, Antigravity, and OpenClaw. Native logs stay read-only. Tang keeps a local memory of those sessions in `~/.tang/index.db` — search, confirmed joins, optional Rooms, and an optional compiled wiki — without writing native logs.
+Supported readers: **Codex**, **Grok**, **OpenCode**, **Cursor**, **Claude Code**, **Antigravity**, and **OpenClaw**. Default recall is pure SQLite FTS5—no daemon, no network, no API keys.
 
 </td>
 <td width="32%" align="right" valign="top">
@@ -19,31 +19,39 @@ Supported readers: Codex, Grok, OpenCode, Cursor, Claude Code, Antigravity, and 
 </tr>
 </table>
 
-## The Multiverse Map
+## Local Memory Across Harnesses
 
-Every edge is a continuation you confirmed. Several sources can merge into one session, and that session can later branch. Tang does not invent the relationships.
+Coding-agent context gets scattered fast: an experiment starts in Codex, continues in Grok, and gets scripted in OpenCode across three different repos. Tang keeps one local, redacted memory layer across all of them:
 
-```text
-  A grok ─────────────┐                       ┌─▶ D codex
-                      │                       │
-                      ├─▶ C codex ────────────┤
-                      │                       │
-  B codex ────────────┘                       └─▶ E codex ────────────┐
-                                                                      │
-  F grok ─────────────────────────────────────────────────────────────┼─▶ ★G codex
-                                                                      │
-  ×U grok ────────────────────────────────────────────────────────────┘
-```
+1. **Deterministic indexing & hygiene (`tang index --all`).** Scans every detected local harness store into `~/.tang/index.db`, strips leading host wrappers so titles and snippets show your real prompts, redacts secrets and home paths, and fingerprints each <= 8 KiB capsule.
+2. **Millisecond FTS5 recall (`tang recall`, `tang search`).** Weighted multi-column BM25 (`title > labels/rooms > project > body`) over `porter unicode61` with automatic quoting for hyphenated queries and `--sort recent` when you want the latest decision first. Never opens native logs, never contacts Ollama.
+3. **Cross-project Rooms (`tang room`).** Many-to-many topic bundles keyed by immutable `source_id` across repos and harnesses—so related sessions stay searchable and exportable together without inventing continuation edges.
+4. **Compiled wiki continuity (`tang wiki`, optional).** Point Tang at any Markdown, Obsidian, or OpenClaw wiki folder (`~/.tang/config.toml`), export redacted source bundles (`tang export bundle`), generate deterministic zero-LLM draft scaffolds (`tang wiki draft`), and run pure-Rust staleness sync and linting (`tang wiki sync`, `tang wiki queue`, `tang wiki lint`). `tang wiki sync` never edits your Markdown.
+5. **Opt-in local hybrid recall (`tang index --embed`, `--hybrid`, optional).** Store `nomic-embed-text` vectors from loopback Ollama only (`http://127.0.0.1:11434`) in `capsule_embeddings` to catch paraphrases that pure keyword search misses, or run read-only `tang room --suggest` against Room centroids.
 
-`U` is present in the graph and unavailable as a native source, so it cannot start a new edge. `G` is the active handle.
-
-![The isolated tang demo: research and review merge into a plan, the plan branches, and testing plus an unavailable source merge into active session G.](docs/assets/tang-multiverse-demo.svg)
-
-That card is the real `tang demo --svg --width 120` output. Regenerate it from a checkout with:
+See [`docs/walkthrough.md`](docs/walkthrough.md) for a full end-to-end walkthrough (indexing, weighted recall, Rooms, wiki draft/lint, and FTS5 vs. `--hybrid`).
 
 ```bash
-cargo run --manifest-path rust/Cargo.toml -- demo --svg --width 120 \
-  --output docs/assets/tang-multiverse-demo.svg
+# 1. Index all detected local harness stores into ~/.tang/index.db
+tang index --all
+
+# 2. Pure-FTS5 recall (~3-5 ms, no daemon, no network)
+tang recall "edo"
+tang recall "edo" --sort recent
+
+# 3. Group related sessions across repos and harnesses into a Room
+tang room add edo tools/O3 cinema/G35 workspace/C222
+tang room show edo
+
+# 4. Export a redacted source bundle or deterministic wiki draft scaffold
+tang export bundle edo --out /tmp/edo-bundle.md
+tang wiki init --standalone --dir ~/notes/wiki
+tang wiki draft edo --title "Edo Canal Short" --out ~/notes/wiki/edo-draft.md
+tang wiki sync && tang wiki lint
+
+# 5. Optional: local loopback Ollama embeddings for paraphrase recall
+tang index --embed
+tang recall "animated samurai swordfight cherry blossom clip" --hybrid
 ```
 
 Per-harness capabilities are listed in [`docs/harness-matrix.md`](docs/harness-matrix.md).
@@ -56,77 +64,73 @@ cargo build --manifest-path rust/Cargo.toml --release
 cargo test --manifest-path rust/Cargo.toml
 ```
 
-Linux is the tested platform. This tree makes no macOS or Windows claim.
+Linux is the tested platform. This tree makes no macOS or Windows claim. Crate/CLI version stays `tang 2.0.0`; "Tang 2.1" names this local-memory increment in prose, not a new semver.
 
 ## Commands
 
+### Memory & Recall
+
 | Command | What it does |
 |---|---|
-| `tang index` | Read each configured harness store into `~/.tang/index.db`. A session from another directory is kept and tagged with that directory |
-| `tang browse` / `tang cards` | List project sessions. `--cards` prints cards. Filters: `--harness`, `--health`, `--since`, `--until`, `--include-unavailable` |
-| `tang search QUERY` | Search the global index. `--directory` filters the redacted directory tag. Does not open native logs |
-| `tang catalog sync` | Copy redacted capsules into the global catalog |
-| `tang recall [QUERY]` | Search the global index. `--label` and `--category` still read the catalog copy |
-| `tang label add\|remove HANDLE LABEL` | Attach or remove an operator tag |
-| `tang context HANDLE...` | Reread the selected native sources, redact them, and cite the pack. A missing or symlinked source keeps the stored capsule |
-| `tang context all --for HANDLE` | Pack the confirmed predecessors of a session |
-| `tang join` / `tang link` | Record a same-project continuation. `--into HANDLE` or `--current --current-native-id ID` |
-| `tang title HANDLE TITLE` | Set a custom title. `--clear` restores the previous one |
-| `tang graph [HANDLE]` | Render the Multiverse Map. `tang map` is the same command |
-| `tang demo` | Print an isolated map. It does not create a database or read native logs |
+| `tang index [--all] [--embed]` | Read configured (or all detected) harness stores into `~/.tang/index.db`. Optional `--embed` writes loopback Ollama `nomic-embed-text` vectors without scanning native logs when passed alone |
+| `tang recall [QUERY] [--sort recent] [--hybrid]` | Search the global index with weighted FTS5. Optional `--hybrid` fuses FTS5 with local cosine similarity (RRF; errors if vectors are missing). `--label` and `--category` read `~/.tang/catalog.db` |
+| `tang search QUERY [--sort relevance\|recent]` | Search the global index with snippets and `--directory` / `--harness` / `--health` filters. Does not open native logs |
+| `tang browse` / `tang cards` | List indexed sessions or print session cards |
+| `tang title HANDLE TITLE` | Set a custom title (`--clear` restores the previous one) |
+| `tang catalog sync` | Copy redacted capsules into `~/.tang/catalog.db` for `--label` / `--category` recall and cross-directory `tang join` |
+| `tang label add\|remove HANDLE LABEL` | Attach or remove an operator tag in the catalog |
+
+### Rooms & Compiled Wiki (Optional)
+
+| Command | What it does |
+|---|---|
+| `tang room add\|remove\|list\|show` | Manage many-to-many cross-project topic Rooms keyed by `source_id`. Never creates continuation edges |
+| `tang room --suggest` | Read-only centroid alignment, drift flags, and emerging clusters over local embeddings |
+| `tang export bundle (ROOM \| --sources ...)` | Emit a deterministic, redacted Markdown source bundle |
+| `tang wiki init` | Configure a portable Markdown wiki directory (`karpathy` or `obsidian` mode) in `~/.tang/config.toml` |
+| `tang wiki draft (ROOM \| --sources ...)` | Emit a deterministic `status: draft` Markdown scaffold with verified `tang_sources` fingerprints (zero LLM prose) |
+| `tang wiki sync` / `tang wiki queue` | Strictly read-only scan of wiki frontmatter into `wiki_refs`; list stale and unwikified sessions |
+| `tang wiki lint` | Pure-Rust, zero-LLM checks for broken `[[wikilinks]]`, invalid frontmatter, dead sources, stale fingerprints, and orphans |
+
+### Continuity, Handoff & Maintenance
+
+| Command | What it does |
+|---|---|
+| `tang context HANDLE...` / `tang context all --for HANDLE` | Reread selected native sources (or confirmed predecessors), strip envelopes, redact, and cite the pack |
+| `tang join` / `tang link` | Record an explicit same-project continuation (`--into HANDLE` or `--current --current-native-id ID`) |
+| `tang graph [HANDLE]` / `tang map` | Render confirmed continuations for the current project |
 | `tang resume HANDLE` | Launch the native harness for a project handle |
-| `tang doctor` | Check that SQLite and FTS5 are usable |
-| `tang continuity` | Show the git branch and indexed session count |
-| `tang skill install codex\|claude\|opencode` | Copy the bundled skill into a home you pass with `--cwd` |
-| `tang stats` | Count sessions, harnesses, categories, labels, edges, and components |
-| `tang purge --all --yes` | Delete this project's derived rows. Native logs stay |
+| `tang demo` | Render an isolated in-memory graph without touching any database or native logs |
+| `tang doctor` / `tang continuity` / `tang stats` | Verify SQLite/FTS5 readiness, git branch + session counts, and catalog totals |
+| `tang skill install codex\|claude\|opencode` | Copy the bundled agent skill into a target home |
+| `tang purge --all --yes` | Delete the current project's derived rows. Native logs stay untouched |
 
-`--json` prints `schema_version: 1` where a command has a machine-readable form. `--ascii` forces ASCII connectors on the map and cards.
+`--json` prints `schema_version: 1` where a command has a machine-readable form. Override the index path with `--database PATH` or `TANG_INDEX`.
 
-```bash
-tang index --codex-home ~/.codex --grok-home ~/.grok
-tang catalog sync
-tang recall "cache boundary"
-tang label add C2 release
-tang join --from C1 --from G1 --into C2
-tang graph
-tang demo --ascii
-```
+## Confirmed Handoffs & Session Cards
 
-A harness is scanned only when its home flag is set, except Codex, which is the default when you pass no harness flag. `tang index --all` reads each detected local store.
+Rooms group related topics across projects; **confirmed continuations** stay strictly per-project and explicit. When you finish a session in one harness and explicitly continue it in another via `tang join`, Tang records only the edges you confirm—it never invents lineage.
 
-## Memory
+![The isolated tang demo: research and review merge into a plan, the plan branches, and testing plus an unavailable source merge into active session G.](docs/assets/tang-multiverse-demo.svg)
 
-The map is still only the continuations you confirm. Tang 2.1, in prose, adds local memory beside that graph: fast recall, optional Rooms, and an optional compiled wiki. The crate stays `tang 2.0.0`. None of this is required for ordinary search or for a confirmed join, and default recall needs no daemon and no network.
-
-The live store is `~/.tang/index.db`. Override it with `--database PATH` or `TANG_INDEX`. `ProjectIdentity` still names `PROJECT/.tang/tang.db`, but `index_path()` and `open_work()` open the global index. `tang join` writes into the path `tang catalog sync` recorded. A sync of the default index records `~/.tang/index.db`.
-
-`tang index --all` fills the index from each detected harness store. `tang index --embed` is optional. It stores `nomic-embed-text` vectors from loopback Ollama only (default `http://127.0.0.1:11434`) in `capsule_embeddings`. Passed alone, `--embed` does not scan native logs.
-
-`tang recall` and `tang search` stay on FTS5 (`porter unicode61`) and never contact Ollama. A bare hyphenated query is quoted so it is not an FTS syntax error. `tang recall --sort recent` orders by time. `tang recall --hybrid` fuses FTS5 with in-process cosine similarity and ranks by reciprocal rank fusion. It cannot be combined with `--sort recent`, `--label`, `--category`, or `--harness`. If embeddings for the model are missing, it errors and does not fall back to FTS5.
-
-`tang room add`, `tang room remove`, `tang room list`, and `tang room show` group topics across projects. Membership is many-to-many on `source_id` in `rooms` and `room_members`. A Room does not create a continuation edge. `tang join` is still same-project only. `tang room --suggest` only reads room centroids and does not write.
-
-`tang export bundle` writes a redacted Markdown bundle for a Room or for `--sources`. The wiki is optional. `tang wiki init` chooses a Markdown folder and stores it in `~/.tang/config.toml` under `[wiki]` (`dir`, `mode` `karpathy` or `obsidian`). Those pages are not inside SQLite. `tang wiki sync` is read-only on the Markdown. `tang wiki queue` and `tang wiki lint` do not modify it either. `tang wiki draft` is deterministic Rust, not a model. A page with `status: draft` does not count as compiled coverage.
-
-`--label` and `--category` on `tang recall` still read `~/.tang/catalog.db`. That file is created only by `tang catalog sync`.
-
-## Session cards
-
-`tang cards` and `tang browse --cards` print one card per indexed session: handle, harness, health, time, and title.
+That Multiverse card is live `tang demo --svg --width 120` output (regenerate with `cargo run --manifest-path rust/Cargo.toml -- demo --svg --width 120 --output docs/assets/tang-multiverse-demo.svg`). For quick visual scanning of sessions, `tang cards` renders one card per indexed session:
 
 ![Human-approved Tang session cards showing harness identity, health, and the session title.](docs/assets/tang-session-cards.png)
 
-## Privacy
+## Privacy & Architecture
 
-- The index at `~/.tang/index.db` is created mode `0600`, and its parent is user-only, where the code sets POSIX permissions. The catalog at `~/.tang/catalog.db` is created only by `tang catalog sync`.
-- Capsules hold at most 8 KiB of redacted visible text.
-- Secrets, tokens, and home paths are redacted before they are stored or shown.
-- `tang recall` and `tang search` read derived databases, not native logs.
-- Joins that would cross projects are refused.
-- `tang purge` does not delete native logs.
+- **One derived index:** `~/.tang/index.db` (mode `0600`, user-only parent directory where POSIX permissions apply; schema `user_version` 10). `~/.tang/catalog.db` is created only by `tang catalog sync`.
+- **Native logs stay read-only:** Tang never writes to harness transcripts; `tang purge` deletes derived rows only.
+- **Bounded & redacted:** Capsules hold at most 8 KiB of visible text with leading host wrappers stripped and secrets, tokens, and home paths redacted before storage or export.
+- **Zero-daemon default recall:** `tang recall` and `tang search` read SQLite FTS5 only and never contact Ollama or the network. Opt-in embeddings (`tang index --embed`, `tang recall --hybrid`) refuse non-loopback endpoints.
+- **Deterministic overnight pipeline:** `tang index --all && tang wiki sync && tang wiki lint` runs in pure Rust with zero LLM calls; synthesis happens only when you ask.
 
-The v1 specification remains [`docs/tangspec.md`](docs/tangspec.md), with a Tang 2.1 amendment. The 2.0 plan is [`docs/tang-2.0.md`](docs/tang-2.0.md). This increment is not a new semver.
+Specifications and design history:
+- Walkthrough: [`docs/walkthrough.md`](docs/walkthrough.md)
+- Harness capabilities: [`docs/harness-matrix.md`](docs/harness-matrix.md)
+- Specification (with Tang 2.1 amendment): [`docs/tangspec.md`](docs/tangspec.md)
+- Historical 2.0 plan & 2.1 summary: [`docs/tang-2.0.md`](docs/tang-2.0.md)
+- Decision log: [`decision.md`](decision.md)
 
 ## License
 
