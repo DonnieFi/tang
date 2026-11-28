@@ -48,8 +48,16 @@ pub const RRF_K: f64 = 60.0;
 pub const SUGGEST_MIN_COSINE: f32 = 0.72;
 /// Flag drift when a member's leave-one-out centroid cosine is strictly below this.
 pub const DRIFT_MAX_COSINE: f32 = 0.45;
-/// Complete-linkage threshold for emerging clusters among sessions that belong to no room.
+/// All-pairs threshold for greedy all-pairs-threshold clustering among sessions
+/// that belong to no room (prevents transitive chaining because every added
+/// member must meet `>= cluster_min_cosine` against all existing members).
 pub const CLUSTER_MIN_COSINE: f32 = 0.85;
+/// Maximum number of unassigned sessions considered for emerging cluster
+/// discovery, selected deterministically by `(updated_at DESC, source_id ASC)`.
+pub const MAX_CLUSTER_CANDIDATES: usize = 1_500;
+/// Maximum number of high-scoring undirected pairs (`i < j`) retained during
+/// emerging cluster discovery to bound peak memory on dense corpora.
+pub const MAX_CLUSTER_EDGES: usize = 100_000;
 /// Default maximum room suggestions returned per room.
 pub const DEFAULT_SUGGEST_LIMIT_PER_ROOM: usize = 10;
 /// Default maximum number of emerging clusters returned.
@@ -199,6 +207,7 @@ struct PendingEmbed {
 #[derive(Debug, Clone)]
 struct AlignedEmbedding {
     source_id: String,
+    updated_at: String,
     unit: Vec<f32>,
 }
 
@@ -965,11 +974,15 @@ pub fn suggest_rooms_with_options(
             .then_with(|| left.1.cmp(&right.1))
     });
 
-    let mut unassigned: Vec<&str> = by_id
-        .keys()
-        .copied()
-        .filter(|source_id| !in_any_room.contains(source_id))
+    let mut unassigned_ranked: Vec<(&str, &str)> = aligned
+        .iter()
+        .filter(|row| !in_any_room.contains(row.source_id.as_str()))
+        .map(|row| (row.updated_at.as_str(), row.source_id.as_str()))
         .collect();
+    unassigned_ranked
+        .sort_unstable_by(|left, right| right.0.cmp(left.0).then_with(|| left.1.cmp(right.1)));
+    unassigned_ranked.truncate(MAX_CLUSTER_CANDIDATES);
+    let mut unassigned: Vec<&str> = unassigned_ranked.into_iter().map(|(_, id)| id).collect();
     unassigned.sort_unstable();
     let raw_clusters = emerging_clusters(&unassigned, &by_id, options);
 
@@ -1123,20 +1136,62 @@ fn load_session_metadata(
     for source_id in ids {
         let row = statement
             .query_row([source_id], |record| {
-                Ok(SessionMeta {
-                    handle: record.get(0)?,
-                    harness: record.get(1)?,
-                    title: record.get(2)?,
-                    canonical_wing: record.get(3)?,
-                })
+                Ok((
+                    record.get::<_, String>(0)?,
+                    record.get::<_, String>(1)?,
+                    record.get::<_, String>(2)?,
+                    record.get::<_, String>(3)?,
+                ))
             })
             .optional()
             .map_err(storage)?;
-        if let Some(meta) = row {
-            map.insert((*source_id).to_string(), meta);
+        if let Some((raw_handle, raw_harness, raw_title, raw_wing)) = row {
+            let harness = sanitize_hydrated_display(&raw_harness);
+            let handle = sanitize_hydrated_display(&raw_handle);
+            let title = sanitize_hydrated_title(&harness, &raw_title);
+            let canonical_wing = sanitize_hydrated_wing(&raw_wing);
+            map.insert(
+                (*source_id).to_string(),
+                SessionMeta {
+                    handle,
+                    harness,
+                    title,
+                    canonical_wing,
+                },
+            );
         }
     }
     Ok(map)
+}
+
+fn sanitize_hydrated_display(raw: &str) -> String {
+    let scrubbed = crate::metadata::scrub_urls_in_text(raw);
+    let redacted = crate::redact::redact(&scrubbed, crate::redact::ContentKind::DisplayMetadata);
+    single_line_title(&redacted)
+}
+
+fn sanitize_hydrated_title(adapter: &str, raw_title: &str) -> String {
+    let adapter_lower = adapter.trim().to_ascii_lowercase();
+    let stripped = crate::envelope::strip_leading_host_envelopes(&adapter_lower, raw_title);
+    if stripped.trim().is_empty() || crate::envelope::is_host_envelope(&stripped) {
+        return String::new();
+    }
+    let scrubbed = crate::metadata::scrub_urls_in_text(&stripped);
+    let redacted = crate::redact::redact(&scrubbed, crate::redact::ContentKind::Title);
+    single_line_title(&redacted)
+}
+
+fn sanitize_hydrated_wing(raw_wing: &str) -> String {
+    let trimmed = raw_wing.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.trim_end_matches('/');
+    let candidate = if stripped.is_empty() { "/" } else { stripped };
+    let scrubbed = crate::metadata::scrub_urls_in_text(candidate);
+    let redacted = crate::redact::redact(&scrubbed, crate::redact::ContentKind::DisplayMetadata);
+    single_line_title(&redacted)
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -1318,42 +1373,54 @@ struct RawCluster {
     mean_cosine: f32,
 }
 
+/// Greedy all-pairs-threshold clustering over bounded unassigned candidates.
+///
+/// Prevents transitive chaining because every added member must meet
+/// `>= options.cluster_min_cosine` against all existing members in the cluster.
+/// Candidate count is capped at [`MAX_CLUSTER_CANDIDATES`] and stored
+/// undirected seed edges (`left < right`) are capped at [`MAX_CLUSTER_EDGES`]
+/// without building duplicate symmetric adjacency lists.
 fn emerging_clusters(
     ids: &[&str],
     by_id: &BTreeMap<&str, &[f32]>,
     options: RoomSuggestOptions,
 ) -> Vec<RawCluster> {
+    let ids = &ids[..ids.len().min(MAX_CLUSTER_CANDIDATES)];
     if options.max_clusters == 0 || options.max_cluster_size < 2 || ids.len() < 2 {
         return Vec::new();
     }
     let vectors: Vec<&[f32]> = ids.iter().map(|id| by_id[id]).collect();
-    let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ids.len()];
-    let mut edges: Vec<(usize, usize, f32)> = Vec::new();
+    let per_node_edge_cap = (MAX_CLUSTER_EDGES / ids.len().max(1)).max(1);
+    let mut edges: Vec<(u32, u32, f32)> = Vec::new();
+    let mut row_edges: Vec<(u32, u32, f32)> = Vec::new();
     for left in 0..ids.len() {
         let left_vec = vectors[left];
-        for right in (left + 1)..ids.len() {
-            let score = cosine_unit(left_vec, vectors[right]);
+        row_edges.clear();
+        for (right, right_vec) in vectors.iter().enumerate().skip(left + 1) {
+            let score = cosine_unit(left_vec, right_vec);
             if score >= options.cluster_min_cosine {
-                edges.push((left, right, score));
-                adj[left].push((right, score));
-                adj[right].push((left, score));
+                row_edges.push((left as u32, right as u32, score));
             }
+        }
+        if row_edges.len() > per_node_edge_cap {
+            compact_cluster_edges(&mut row_edges, per_node_edge_cap);
+        }
+        edges.extend_from_slice(&row_edges);
+        if edges.len() >= MAX_CLUSTER_EDGES * 2 {
+            compact_cluster_edges(&mut edges, MAX_CLUSTER_EDGES);
         }
     }
     if edges.is_empty() {
         return Vec::new();
     }
-    edges.sort_by(|left, right| {
-        right
-            .2
-            .total_cmp(&left.2)
-            .then_with(|| left.0.cmp(&right.0))
-            .then_with(|| left.1.cmp(&right.1))
-    });
+    edges.sort_unstable_by(compare_cluster_edges);
+    edges.truncate(MAX_CLUSTER_EDGES);
 
     let mut assigned = vec![false; ids.len()];
     let mut clusters = Vec::new();
     for &(u, v, _) in &edges {
+        let u = u as usize;
+        let v = v as usize;
         if assigned[u] || assigned[v] {
             continue;
         }
@@ -1361,8 +1428,24 @@ fn emerging_clusters(
         assigned[v] = true;
         let mut members = vec![u, v];
 
-        // Complete-linkage candidate pool: unassigned nodes connected to every current member.
-        let mut candidates = intersect_weighted_neighbors(&adj[u], &adj[v], &assigned);
+        // Greedy all-pairs-threshold candidate pool: unassigned nodes meeting
+        // `>= cluster_min_cosine` against every existing cluster member.
+        let mut candidates: Vec<(usize, f32)> = Vec::new();
+        if members.len() < options.max_cluster_size {
+            for node in 0..ids.len() {
+                if assigned[node] {
+                    continue;
+                }
+                let su = cosine_unit(vectors[u], vectors[node]);
+                if su < options.cluster_min_cosine {
+                    continue;
+                }
+                let sv = cosine_unit(vectors[v], vectors[node]);
+                if sv >= options.cluster_min_cosine {
+                    candidates.push((node, su + sv));
+                }
+            }
+        }
         while members.len() < options.max_cluster_size && !candidates.is_empty() {
             let best_pos = candidates
                 .iter()
@@ -1380,7 +1463,19 @@ fn emerging_clusters(
             if members.len() >= options.max_cluster_size {
                 break;
             }
-            candidates = intersect_weighted_neighbors(&candidates, &adj[chosen], &assigned);
+            let chosen_vec = vectors[chosen];
+            candidates.retain_mut(|(node, sum_score)| {
+                if assigned[*node] {
+                    return false;
+                }
+                let score = cosine_unit(chosen_vec, vectors[*node]);
+                if score >= options.cluster_min_cosine {
+                    *sum_score += score;
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         members.sort_unstable();
@@ -1407,28 +1502,20 @@ fn emerging_clusters(
     clusters
 }
 
-fn intersect_weighted_neighbors(
-    left: &[(usize, f32)],
-    right: &[(usize, f32)],
-    assigned: &[bool],
-) -> Vec<(usize, f32)> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < left.len() && j < right.len() {
-        match left[i].0.cmp(&right[j].0) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                let node = left[i].0;
-                if !assigned[node] {
-                    out.push((node, left[i].1 + right[j].1));
-                }
-                i += 1;
-                j += 1;
-            }
-        }
+fn compare_cluster_edges(left: &(u32, u32, f32), right: &(u32, u32, f32)) -> std::cmp::Ordering {
+    right
+        .2
+        .total_cmp(&left.2)
+        .then_with(|| left.0.cmp(&right.0))
+        .then_with(|| left.1.cmp(&right.1))
+}
+
+fn compact_cluster_edges(edges: &mut Vec<(u32, u32, f32)>, cap: usize) {
+    if edges.len() <= cap {
+        return;
     }
-    out
+    edges.select_nth_unstable_by(cap, compare_cluster_edges);
+    edges.truncate(cap);
 }
 
 fn cluster_cosine_stats(members: &[usize], vectors: &[&[f32]]) -> (f32, f32) {
@@ -1586,6 +1673,11 @@ fn load_aligned_embeddings(conn: &Connection, model: &str) -> Result<Vec<Aligned
         "NULL"
     };
     let title_expr = if has_sessions { "s.title" } else { "NULL" };
+    let updated_expr = if has_sessions {
+        "COALESCE(s.updated_at, '')"
+    } else {
+        "''"
+    };
     let sql = format!(
         "SELECT e.source_id,
                 e.dims,
@@ -1594,7 +1686,8 @@ fn load_aligned_embeddings(conn: &Connection, model: &str) -> Result<Vec<Aligned
                 {custom_expr},
                 {title_expr},
                 COALESCE(c.search_text, ''),
-                COALESCE(c.capsule_fingerprint, '')
+                COALESCE(c.capsule_fingerprint, ''),
+                {updated_expr}
          FROM capsule_embeddings AS e
          JOIN capsules AS c ON c.source_id = e.source_id
          {session_join}
@@ -1614,13 +1707,16 @@ fn load_aligned_embeddings(conn: &Connection, model: &str) -> Result<Vec<Aligned
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })
         .map_err(storage)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(storage)?;
     let mut aligned = Vec::new();
-    for (source_id, dims, stored_fp, blob, custom, title, search_text, capsule_fp) in rows {
+    for (source_id, dims, stored_fp, blob, custom, title, search_text, capsule_fp, updated_at) in
+        rows
+    {
         let display = resolve_display_title(custom.as_deref(), title.as_deref().unwrap_or(""));
         let embed_text = document_embed_text(&display, &search_text);
         let current_fp = embed_fingerprint(&capsule_fp, &embed_text);
@@ -1643,6 +1739,7 @@ fn load_aligned_embeddings(conn: &Connection, model: &str) -> Result<Vec<Aligned
         };
         aligned.push(AlignedEmbedding {
             source_id,
+            updated_at,
             unit: l2_normalize(&values),
         });
     }

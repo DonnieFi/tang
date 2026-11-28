@@ -2342,3 +2342,361 @@ fn wiki_draft_recreation_summary_stays_compatible_with_sync_and_lint() {
         "expected 0 lint errors, got: {lint_json}"
     );
 }
+
+#[test]
+fn recipe_and_bundle_enforce_ancestor_symlinks_exclusive_out_force_url_scrub_and_table_escaping() {
+    let dir = TempDir::new("recipe-hardening");
+    let home = dir.path().join("home");
+    let wiki_dir = dir.path().join("wiki");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&wiki_dir).unwrap();
+
+    let db_path = dir.path().join("index.db");
+    let db_arg = db_path.to_str().unwrap();
+    let conn = open_project_database(&db_path).unwrap();
+
+    // Session C9: missing native locator (capsule fallback) with truncated capsule excerpt,
+    // longer/cleaner persisted metadata.first_prompt, credentialed URLs, and table-breaking metadata.
+    seed_session(
+        &conn,
+        "codex:default:harden-1",
+        "git:sha256:harden",
+        "codex",
+        "harden-1",
+        "C9",
+        "/work/harden",
+        "/work/harden",
+        "Hardening test with https://ghp_secret@github.com/org/repo?secret=1#access_token=abc",
+        "2026-11-28T09:30:00Z",
+        "/nonexistent/native/path.jsonl",
+        &[
+            ("user", "Short truncated capsule…[Truncated]"),
+            ("agent", "Assistant reply"),
+        ],
+        "Hardening test",
+    );
+    seed_session_metadata(
+        &conn,
+        "codex:default:harden-1",
+        &["gpt-6.1\\|line1\nline2"],
+        &["openai"],
+        "high",
+        "0.145.0",
+        "feat/escape\\|branch\r\nnext",
+        "deadbeef",
+        "Full persisted opening prompt with https://ghp_secret@github.com/org/repo?%74%6f%6b%65%6e=bad&v=42#access_token=fragsecret and no truncation",
+        &["https://ghp_secret@github.com/org/repo?sig=bad&tab=3#access_token=frag"],
+        &["shot https://tokenonly@cdn.example.com/a.png?auth=secret&page=2#tok"],
+        r#"{"input":100,"output":50,"reasoning":0,"cache":{"read":0,"write":0}}"#,
+        Some(0.01),
+    );
+
+    // Session C10: real native Codex JSONL file with a follow-up user turn longer than
+    // MAX_EXCERPT_CHARS (8000 chars) ending with `#benchmark-prompt` + credentialed URL.
+    let native_jsonl = dir.path().join("rollout-harden-10.jsonl");
+    let long_tail_prompt = format!(
+        "Evaluate https://ghp_secret@github.com/org/repo?%74%6f%6b%65%6e=bad&tab=2#access_token=fragsecret {} #benchmark-prompt",
+        "x".repeat(8_200)
+    );
+    let native_lines = [
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Opening native prompt" }]
+            }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Assistant reply" }]
+            }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": long_tail_prompt }]
+            }
+        }),
+    ];
+    fs::write(
+        &native_jsonl,
+        native_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    seed_session(
+        &conn,
+        "codex:default:harden-10",
+        "git:sha256:harden",
+        "codex",
+        "harden-10",
+        "C10",
+        "/work/harden",
+        "/work/harden",
+        "Long tagged turn test",
+        "2026-11-28T09:31:00Z",
+        native_jsonl.to_str().unwrap(),
+        &[("user", "Opening native prompt")],
+        "Long tagged turn test",
+    );
+    drop(conn);
+
+    // 1a. Recipe C9 prefers persisted metadata.first_prompt over truncated capsule and scrubs all URLs.
+    let recipe_out = run_tang(&home, &["recipe", "C9", "--database", db_arg, "--json"]);
+    assert!(
+        recipe_out.status.success(),
+        "stderr: {}",
+        stderr_str(&recipe_out)
+    );
+    let rj: Value = serde_json::from_str(&stdout_str(&recipe_out)).unwrap();
+    let orig = rj["recipes"][0]["original_prompt"].as_str().unwrap();
+    assert!(
+        orig.contains("Full persisted opening prompt"),
+        "orig={orig}"
+    );
+    assert!(
+        orig.contains("https://github.com/org/repo?v=42"),
+        "orig={orig}"
+    );
+    assert!(!orig.contains("ghp_secret"));
+    assert!(!orig.contains("fragsecret"));
+    assert!(!orig.contains("%74%6f%6b%65%6e"));
+    assert_eq!(
+        rj["recipes"][0]["urls"],
+        json!(["https://github.com/org/repo?tab=3"])
+    );
+    assert_eq!(
+        rj["recipes"][0]["attachments"],
+        json!(["shot https://cdn.example.com/a.png?page=2"])
+    );
+
+    // 1b. Recipe C10 detects `#benchmark-prompt` on full native turns BEFORE excerpt truncation
+    //     and scrubs embedded URLs in the additional prompt.
+    let recipe10_out = run_tang(&home, &["recipe", "C10", "--database", db_arg, "--json"]);
+    assert!(
+        recipe10_out.status.success(),
+        "stderr: {}",
+        stderr_str(&recipe10_out)
+    );
+    let rj10: Value = serde_json::from_str(&stdout_str(&recipe10_out)).unwrap();
+    let add = rj10["recipes"][0]["additional_prompts"].as_array().unwrap();
+    assert_eq!(
+        add.len(),
+        1,
+        "long turn ending with #benchmark-prompt must be detected before truncation"
+    );
+    let add_text = add[0].as_str().unwrap();
+    assert!(add_text.contains("https://github.com/org/repo?tab=2"));
+    assert!(!add_text.contains("ghp_secret"));
+    assert!(!add_text.contains("fragsecret"));
+
+    // 2. `tang export bundle --first-prompt` also prefers persisted metadata.first_prompt
+    //    over truncated capsule when native reread fails.
+    let fp_out = run_tang(
+        &home,
+        &[
+            "export",
+            "bundle",
+            "--sources",
+            "C9",
+            "--first-prompt",
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(fp_out.status.success(), "stderr: {}", stderr_str(&fp_out));
+    let fpj: Value = serde_json::from_str(&stdout_str(&fp_out)).unwrap();
+    let fp_text = fpj["sources"][0]["excerpts"][0]["text"].as_str().unwrap();
+    assert!(
+        fp_text.contains("Full persisted opening prompt"),
+        "fp_text={fp_text}"
+    );
+    assert!(!fp_text.contains("ghp_secret"));
+
+    // 3. Exclusive creation by default (`file-exists`) and `--force` overwrite on both
+    //    `tang recipe --out` and `tang export bundle --out`.
+    let recipe_file = dir.path().join("existing-recipe.md");
+    fs::write(&recipe_file, "ORIGINAL RECIPE").unwrap();
+    let refuse_recipe = run_tang(
+        &home,
+        &[
+            "recipe",
+            "C9",
+            "--out",
+            recipe_file.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!refuse_recipe.status.success());
+    assert!(
+        stderr_str(&refuse_recipe).contains("--force"),
+        "stderr: {}",
+        stderr_str(&refuse_recipe)
+    );
+    assert_eq!(fs::read_to_string(&recipe_file).unwrap(), "ORIGINAL RECIPE");
+    let force_recipe = run_tang(
+        &home,
+        &[
+            "recipe",
+            "C9",
+            "--out",
+            recipe_file.to_str().unwrap(),
+            "--force",
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(
+        force_recipe.status.success(),
+        "stderr: {}",
+        stderr_str(&force_recipe)
+    );
+    assert!(fs::read_to_string(&recipe_file)
+        .unwrap()
+        .contains("# Tang Recreation Card"));
+
+    let bundle_file = dir.path().join("existing-bundle.md");
+    fs::write(&bundle_file, "ORIGINAL BUNDLE").unwrap();
+    let refuse_bundle = run_tang(
+        &home,
+        &[
+            "export",
+            "bundle",
+            "--sources",
+            "C9",
+            "--out",
+            bundle_file.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!refuse_bundle.status.success());
+    assert!(
+        stderr_str(&refuse_bundle).contains("--force"),
+        "stderr: {}",
+        stderr_str(&refuse_bundle)
+    );
+    assert_eq!(fs::read_to_string(&bundle_file).unwrap(), "ORIGINAL BUNDLE");
+    let force_bundle = run_tang(
+        &home,
+        &[
+            "export",
+            "bundle",
+            "--sources",
+            "C9",
+            "--out",
+            bundle_file.to_str().unwrap(),
+            "--force",
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(
+        force_bundle.status.success(),
+        "stderr: {}",
+        stderr_str(&force_bundle)
+    );
+    assert!(fs::read_to_string(&bundle_file)
+        .unwrap()
+        .contains("# Tang Source Bundle"));
+
+    // 4. Symlinked ancestor directory (not just immediate parent) is strictly refused
+    //    on both `tang recipe --out` and `tang export bundle --out`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_outside = dir.path().join("outside-real");
+        fs::create_dir_all(real_outside.join("nested")).unwrap();
+        let sym_ancestor = dir.path().join("sym-ancestor");
+        symlink(&real_outside, &sym_ancestor).unwrap();
+        let deep_target = sym_ancestor.join("nested/deep/out.md");
+
+        let bad_recipe = run_tang(
+            &home,
+            &[
+                "recipe",
+                "C9",
+                "--out",
+                deep_target.to_str().unwrap(),
+                "--database",
+                db_arg,
+            ],
+        );
+        assert!(!bad_recipe.status.success());
+        assert!(
+            stderr_str(&bad_recipe).contains("symlink"),
+            "stderr: {}",
+            stderr_str(&bad_recipe)
+        );
+
+        let bad_bundle = run_tang(
+            &home,
+            &[
+                "export",
+                "bundle",
+                "--sources",
+                "C9",
+                "--out",
+                deep_target.to_str().unwrap(),
+                "--database",
+                db_arg,
+            ],
+        );
+        assert!(!bad_bundle.status.success());
+        assert!(
+            stderr_str(&bad_bundle).contains("symlink"),
+            "stderr: {}",
+            stderr_str(&bad_bundle)
+        );
+        assert!(!real_outside.join("nested/deep/out.md").exists());
+    }
+
+    // 5. Wiki draft Recreation Summary table flattens newlines and escapes `\\` before `|`.
+    let draft_path = wiki_dir.join("harden-draft.md");
+    let draft_out = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "C9",
+            "--title",
+            "Hardening Draft",
+            "--wiki",
+            wiki_dir.to_str().unwrap(),
+            "--out",
+            draft_path.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(
+        draft_out.status.success(),
+        "stderr: {}",
+        stderr_str(&draft_out)
+    );
+    let draft_md = fs::read_to_string(&draft_path).unwrap();
+    let table_row = draft_md
+        .lines()
+        .find(|line| line.starts_with("| `harden/C9`"))
+        .expect("expected Recreation Summary table row");
+    assert!(
+        table_row.contains("gpt-6.1\\\\\\|line1 line2"),
+        "row={table_row}"
+    );
+    assert!(
+        table_row.contains("feat/escape\\\\\\|branch next"),
+        "row={table_row}"
+    );
+}

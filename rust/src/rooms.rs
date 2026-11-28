@@ -12,7 +12,8 @@ use crate::envelope::{is_host_envelope, strip_leading_host_envelopes};
 use crate::error::{storage, Result, TangError};
 use crate::index_store::{open_project_database, sync_session_fts};
 use crate::metadata::{
-    extract_auto_prompt_rooms, format_cost_usd, format_token_usage, SessionMetadata, TokenUsage,
+    extract_auto_prompt_rooms, format_cost_usd, format_token_usage, scrub_urls_in_text,
+    SessionMetadata, TokenUsage,
 };
 use crate::project::normalize_hint;
 use crate::redact::{redact, ContentKind};
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 const MAX_ROOM_NAME_LEN: usize = 64;
 const MAX_EXCERPTS_PER_SESSION: usize = 100;
@@ -693,8 +694,9 @@ fn resolve_target_rows(conn: &Connection, targets: &[String]) -> Result<Vec<RawS
     Ok(rows)
 }
 
-/// Write `content` to `path`, strictly refusing symlink targets (and any
-/// symlinked ancestor components inside `root_guard` if provided).
+/// Write `content` to `path`, strictly refusing symlink targets and any
+/// symlinked ancestor components (either inside `root_guard` if provided, or
+/// across all path ancestors otherwise).
 ///
 /// When `overwrite` is `false`, opens the destination exclusively
 /// (`create_new(true)`) and returns `file-exists` if a regular file is already
@@ -707,6 +709,8 @@ pub fn write_output_no_symlink(
 ) -> Result<()> {
     if let Some(root) = root_guard {
         reject_symlink_components_under(root, path)?;
+    } else {
+        reject_symlink_ancestors(path)?;
     }
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -747,43 +751,8 @@ pub fn write_output_no_symlink(
                 create_parent_dirs_under_guard(root, parent, path)?;
                 reject_symlink_components_under(root, path)?;
             } else {
-                if parent != Path::new("/tmp") && parent != Path::new("/var") {
-                    if let Ok(meta) = fs::symlink_metadata(parent) {
-                        if meta.file_type().is_symlink() {
-                            return Err(TangError::new(
-                                "symlink-refused",
-                                format!(
-                                    "Refusing to write through symlink parent directory: {}",
-                                    parent.display()
-                                ),
-                            ));
-                        }
-                    }
-                }
-                if !parent.exists() {
-                    fs::create_dir_all(parent).map_err(|err| {
-                        TangError::new(
-                            "output",
-                            format!(
-                                "Failed to create output directory {}: {err}",
-                                parent.display()
-                            ),
-                        )
-                    })?;
-                }
-                if parent != Path::new("/tmp") && parent != Path::new("/var") {
-                    if let Ok(meta) = fs::symlink_metadata(parent) {
-                        if meta.file_type().is_symlink() {
-                            return Err(TangError::new(
-                                "symlink-refused",
-                                format!(
-                                    "Refusing to write through symlink parent directory: {}",
-                                    parent.display()
-                                ),
-                            ));
-                        }
-                    }
-                }
+                create_parent_dirs_no_symlink(parent)?;
+                reject_symlink_ancestors(path)?;
             }
         }
     }
@@ -1049,6 +1018,105 @@ fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_exempt_os_root_symlink(path: &Path) -> bool {
+    path == Path::new("/tmp") || path == Path::new("/var")
+}
+
+fn reject_symlink_ancestors(path: &Path) -> Result<()> {
+    let mut cursor = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
+            Component::RootDir => cursor.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => cursor.push(".."),
+            Component::Normal(part) => {
+                cursor.push(part);
+                if is_exempt_os_root_symlink(&cursor) {
+                    continue;
+                }
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(TangError::new(
+                            "symlink-refused",
+                            format!(
+                                "Refusing to traverse or write symlink: {}",
+                                cursor.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(TangError::new(
+                            "output",
+                            format!("Cannot inspect {}: {err}", cursor.display()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_parent_dirs_no_symlink(parent: &Path) -> Result<()> {
+    let mut cursor = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
+            Component::RootDir => cursor.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => cursor.push(".."),
+            Component::Normal(part) => {
+                cursor.push(part);
+                if is_exempt_os_root_symlink(&cursor) {
+                    continue;
+                }
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(TangError::new(
+                            "symlink-refused",
+                            format!(
+                                "Refusing to traverse or write symlink: {}",
+                                cursor.display()
+                            ),
+                        ));
+                    }
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(TangError::new(
+                            "output",
+                            format!(
+                                "Output parent path is not a directory: {}",
+                                cursor.display()
+                            ),
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cursor).map_err(|err| {
+                            TangError::new(
+                                "output",
+                                format!(
+                                    "Failed to create output directory {}: {err}",
+                                    cursor.display()
+                                ),
+                            )
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(TangError::new(
+                            "output",
+                            format!("Cannot inspect {}: {err}", cursor.display()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Choose a backtick fence strictly longer than any backtick sequence in `text`
 /// (minimum 3 backticks) so untrusted excerpts can never break out of Markdown
 /// code blocks or inject raw `[[wikilinks]]`.
@@ -1068,9 +1136,42 @@ pub(crate) fn safe_markdown_fence(text: &str) -> String {
     "`".repeat(longest.saturating_add(1).max(3))
 }
 
-fn load_raw_turns(raw: &RawSessionRow) -> Vec<(String, String)> {
-    crate::context_pack::reread_native_turns(&raw.adapter, &raw.source_id, &raw.locator)
-        .unwrap_or_else(|| stored_capsule_turns(raw.content_json.as_deref()))
+struct LoadedTurns {
+    turns: Vec<(String, String)>,
+    from_native: bool,
+}
+
+fn load_raw_turns(raw: &RawSessionRow) -> LoadedTurns {
+    match crate::context_pack::reread_native_turns(&raw.adapter, &raw.source_id, &raw.locator) {
+        Some(turns) => LoadedTurns {
+            turns,
+            from_native: true,
+        },
+        None => LoadedTurns {
+            turns: stored_capsule_turns(raw.content_json.as_deref()),
+            from_native: false,
+        },
+    }
+}
+
+fn looks_truncated_excerpt(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    trimmed.ends_with(TRUNCATION_MARKER)
+        || trimmed.ends_with("[Truncated]")
+        || trimmed.ends_with("...")
+        || trimmed.ends_with('…')
+}
+
+fn prefer_metadata_first_prompt(capsule_prompt: &str, metadata_prompt: &str) -> bool {
+    if metadata_prompt.is_empty() {
+        return false;
+    }
+    let capsule_truncated = looks_truncated_excerpt(capsule_prompt);
+    let meta_truncated = looks_truncated_excerpt(metadata_prompt);
+    if capsule_truncated && !meta_truncated {
+        return true;
+    }
+    metadata_prompt.len() > capsule_prompt.len()
 }
 
 fn extract_filtered_excerpts(
@@ -1078,9 +1179,9 @@ fn extract_filtered_excerpts(
     metadata: &SessionMetadata,
     filter: ExcerptFilter,
 ) -> Vec<ExportedExcerpt> {
-    let raw_turns = load_raw_turns(raw);
+    let loaded = load_raw_turns(raw);
     let mut excerpts = Vec::new();
-    for (role, text) in raw_turns {
+    for (role, text) in loaded.turns {
         if excerpts.len() >= MAX_EXCERPTS_PER_SESSION {
             break;
         }
@@ -1109,18 +1210,24 @@ fn extract_filtered_excerpts(
             text: clean_text,
         });
         if filter == ExcerptFilter::FirstPrompt {
-            return excerpts;
+            break;
         }
     }
-    if filter == ExcerptFilter::FirstPrompt && excerpts.is_empty() {
+    if filter == ExcerptFilter::FirstPrompt {
         if let Some(fp) = metadata.first_prompt.as_deref() {
-            if let Some((clean_role, clean_text)) = clean_exported_excerpt(&raw.adapter, "user", fp)
+            if let Some((clean_role, meta_text)) = clean_exported_excerpt(&raw.adapter, "user", fp)
             {
-                excerpts.push(ExportedExcerpt {
-                    ordinal: 1,
-                    role: clean_role,
-                    text: clean_text,
-                });
+                if excerpts.is_empty() {
+                    excerpts.push(ExportedExcerpt {
+                        ordinal: 1,
+                        role: clean_role,
+                        text: meta_text,
+                    });
+                } else if !loaded.from_native
+                    && prefer_metadata_first_prompt(&excerpts[0].text, &meta_text)
+                {
+                    excerpts[0].text = meta_text;
+                }
             }
         }
     }
@@ -1131,14 +1238,15 @@ fn extract_recipe_prompts(
     raw: &RawSessionRow,
     metadata: &SessionMetadata,
 ) -> (Option<String>, Vec<String>) {
-    let raw_turns = load_raw_turns(raw);
+    let loaded = load_raw_turns(raw);
     let mut original_prompt: Option<String> = None;
     let mut additional_prompts: Vec<String> = Vec::new();
-    for (role, text) in raw_turns {
+    for (role, text) in loaded.turns {
         if !role.trim().eq_ignore_ascii_case("user") {
             continue;
         }
-        let Some((clean_role, clean_text)) = clean_exported_excerpt(&raw.adapter, &role, &text)
+        let Some((clean_role, full_clean_text)) =
+            clean_exported_excerpt_unbounded(&raw.adapter, &role, &text)
         else {
             continue;
         };
@@ -1146,17 +1254,27 @@ fn extract_recipe_prompts(
             continue;
         }
         if original_prompt.is_none() {
-            original_prompt = Some(clean_text);
+            original_prompt = Some(bound_chars(&full_clean_text, MAX_EXCERPT_CHARS));
         } else if additional_prompts.len() < MAX_EXCERPTS_PER_SESSION
-            && !extract_auto_prompt_rooms(&[("user".to_string(), clean_text.clone())]).is_empty()
+            && !extract_auto_prompt_rooms(&[("user".to_string(), full_clean_text.clone())])
+                .is_empty()
         {
-            additional_prompts.push(clean_text);
+            additional_prompts.push(bound_chars(&full_clean_text, MAX_EXCERPT_CHARS));
         }
     }
-    if original_prompt.is_none() {
-        if let Some(fp) = metadata.first_prompt.as_deref() {
-            if let Some((_, clean_text)) = clean_exported_excerpt(&raw.adapter, "user", fp) {
-                original_prompt = Some(clean_text);
+    if let Some(fp) = metadata.first_prompt.as_deref() {
+        if let Some((_, meta_text)) = clean_exported_excerpt(&raw.adapter, "user", fp) {
+            match original_prompt.as_deref() {
+                None => {
+                    original_prompt = Some(meta_text);
+                }
+                Some(existing)
+                    if !loaded.from_native
+                        && prefer_metadata_first_prompt(existing, &meta_text) =>
+                {
+                    original_prompt = Some(meta_text);
+                }
+                Some(_) => {}
             }
         }
     }
@@ -1234,7 +1352,7 @@ fn load_session_metadata_map(
                 git_branch: non_empty_opt(&git_branch),
                 git_commit: non_empty_opt(&git_commit),
                 first_prompt: non_empty_opt(&first_prompt)
-                    .map(|p| redact(&p, ContentKind::VisibleText)),
+                    .map(|p| redact(&scrub_urls_in_text(&p), ContentKind::VisibleText)),
                 urls: parse_string_vec_json(&urls_json),
                 attachments: parse_string_vec_json(&attachments_json),
                 tokens: serde_json::from_str::<Value>(&tokens_json)
@@ -1286,9 +1404,11 @@ fn stored_capsule_turns(content_json: Option<&str>) -> Vec<(String, String)> {
     turns
 }
 
-/// Clean a single exported excerpt through BOTH the shared leading host-envelope
-/// stripper and Tang's named redaction rules.
-pub fn clean_exported_excerpt(adapter: &str, role: &str, text: &str) -> Option<(String, String)> {
+fn clean_exported_excerpt_unbounded(
+    adapter: &str,
+    role: &str,
+    text: &str,
+) -> Option<(String, String)> {
     let clean_role = single_line(&redact(role, ContentKind::DisplayMetadata));
     if clean_role.is_empty() || looks_like_path(&clean_role) {
         return None;
@@ -1297,12 +1417,20 @@ pub fn clean_exported_excerpt(adapter: &str, role: &str, text: &str) -> Option<(
     if stripped.trim().is_empty() || is_host_envelope(&stripped) {
         return None;
     }
-    let redacted = redact(&stripped, ContentKind::VisibleText)
+    let scrubbed = scrub_urls_in_text(&stripped);
+    let redacted = redact(&scrubbed, ContentKind::VisibleText)
         .trim()
         .to_string();
     if redacted.is_empty() {
         return None;
     }
+    Some((clean_role, redacted))
+}
+
+/// Clean a single exported excerpt through the shared leading host-envelope
+/// stripper, unified URL scrubber, and Tang's named redaction rules.
+pub fn clean_exported_excerpt(adapter: &str, role: &str, text: &str) -> Option<(String, String)> {
+    let (clean_role, redacted) = clean_exported_excerpt_unbounded(adapter, role, text)?;
     Some((clean_role, bound_chars(&redacted, MAX_EXCERPT_CHARS)))
 }
 
@@ -1853,7 +1981,8 @@ fn clean_session_title(row: &RawSessionRow) -> String {
         if stripped.trim().is_empty() || is_host_envelope(&stripped) {
             continue;
         }
-        let clean = single_line(&redact(&stripped, ContentKind::Title));
+        let scrubbed = scrub_urls_in_text(&stripped);
+        let clean = single_line(&redact(&scrubbed, ContentKind::Title));
         if !clean.is_empty() {
             return bound_chars(&clean, MAX_TITLE_CHARS);
         }
@@ -2212,11 +2341,18 @@ fn render_recipe_markdown(
 }
 
 fn escape_inline_code(text: &str) -> String {
-    text.replace('`', "'").replace("[[", "[\\[")
+    text.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('`', "'")
+        .replace("[[", "[\\[")
 }
 
 fn escape_table_cell(text: &str) -> String {
-    text.replace('|', "\\|").replace('`', "'")
+    text.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('`', "'")
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {

@@ -246,7 +246,12 @@ fn append_metadata_filter_sql(
                 " AND EXISTS (
                     SELECT 1 FROM session_metadata AS m
                     WHERE m.source_id = s.source_id
-                      AND instr(LOWER(m.models_json), LOWER(?)) > 0
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(
+                              CASE WHEN json_valid(m.models_json) THEN m.models_json ELSE '[]' END
+                          )
+                          WHERE typeof(value) = 'text' AND instr(lower(value), lower(?)) > 0
+                      )
                 )",
             );
         } else {
@@ -259,7 +264,12 @@ fn append_metadata_filter_sql(
                 " AND EXISTS (
                     SELECT 1 FROM session_metadata AS m
                     WHERE m.source_id = s.source_id
-                      AND instr(LOWER(m.urls_json), LOWER(?)) > 0
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(
+                              CASE WHEN json_valid(m.urls_json) THEN m.urls_json ELSE '[]' END
+                          )
+                          WHERE typeof(value) = 'text' AND instr(lower(value), lower(?)) > 0
+                      )
                 )",
             );
         } else {
@@ -577,22 +587,26 @@ pub fn matches_metadata_filters(
         return Ok(false);
     };
     if let Some(needle) = model {
-        if !models_json
-            .to_ascii_lowercase()
-            .contains(&needle.to_ascii_lowercase())
-        {
+        if !json_array_contains_substr(&models_json, &needle) {
             return Ok(false);
         }
     }
     if let Some(needle) = url {
-        if !urls_json
-            .to_ascii_lowercase()
-            .contains(&needle.to_ascii_lowercase())
-        {
+        if !json_array_contains_substr(&urls_json, &needle) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn json_array_contains_substr(raw_json: &str, needle: &str) -> bool {
+    let needle_lower = needle.to_lowercase();
+    let Ok(items) = serde_json::from_str::<Vec<String>>(raw_json) else {
+        return false;
+    };
+    items
+        .iter()
+        .any(|item| item.to_lowercase().contains(&needle_lower))
 }
 
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {
@@ -704,7 +718,11 @@ fn map_search(error: TangError) -> TangError {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_fts_query;
+    use super::{
+        matches_metadata_filters, normalize_fts_query, recall_index_filtered, IndexRecallFilter,
+        SortMode,
+    };
+    use rusqlite::Connection;
 
     #[test]
     fn preserves_column_selectors_with_quoted_phrases_and_groups() {
@@ -729,5 +747,54 @@ mod tests {
             r#"search_text:"v6/build.py""#
         );
         assert_eq!(normalize_fts_query("title:zero*"), "title:zero*");
+    }
+
+    #[test]
+    fn metadata_filters_match_decoded_json_elements_not_json_syntax() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (source_id TEXT PRIMARY KEY, project_key TEXT NOT NULL, adapter TEXT NOT NULL, session_handle TEXT, title TEXT, health TEXT NOT NULL DEFAULT 'complete', updated_at TEXT NOT NULL, native_available INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE capsules (source_id TEXT PRIMARY KEY, project_key TEXT NOT NULL, content_json TEXT NOT NULL, search_text TEXT NOT NULL);
+             CREATE TABLE session_metadata (source_id TEXT PRIMARY KEY, models_json TEXT NOT NULL, urls_json TEXT NOT NULL);
+             INSERT INTO sessions VALUES ('s1', 'p1', 'codex', 'C1', 'Demo', 'complete', '2026-11-28T00:00:00Z', 1);
+             INSERT INTO capsules VALUES ('s1', 'p1', '{\"excerpts\":[]}', 'demo body');
+             INSERT INTO session_metadata VALUES ('s1', '[\"gpt-6.1-terra\",\"claude-4\"]', '[\"https://github.com/org/repo\",\"https://example.com/a?tab=1\"]');",
+        )
+        .unwrap();
+
+        assert!(matches_metadata_filters(&conn, "s1", Some("GPT-6.1"), None).unwrap());
+        assert!(matches_metadata_filters(&conn, "s1", None, Some("github.com/ORG")).unwrap());
+        // JSON syntax tokens must never match decoded elements.
+        assert!(!matches_metadata_filters(&conn, "s1", Some("\",\""), None).unwrap());
+        assert!(!matches_metadata_filters(&conn, "s1", Some("[\""), None).unwrap());
+        assert!(!matches_metadata_filters(&conn, "s1", None, Some("\",\"")).unwrap());
+
+        let hits = recall_index_filtered(
+            &conn,
+            None,
+            &IndexRecallFilter {
+                harness: None,
+                model: Some("gpt-6.1"),
+                url: Some("github.com/org"),
+            },
+            10,
+            SortMode::Recent,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let bad_syntax = recall_index_filtered(
+            &conn,
+            None,
+            &IndexRecallFilter {
+                harness: None,
+                model: Some("\",\""),
+                url: None,
+            },
+            10,
+            SortMode::Recent,
+        )
+        .unwrap();
+        assert!(bad_syntax.is_empty());
     }
 }

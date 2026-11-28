@@ -991,7 +991,7 @@ fn suggest_complete_linkage_prevents_transitive_chaining_and_caps_clusters() {
         );
         assert!(
             cluster.min_cosine >= CLUSTER_MIN_COSINE - 1e-4,
-            "complete-linkage min_cosine must be >= {CLUSTER_MIN_COSINE}, got {}",
+            "greedy all-pairs-threshold min_cosine must be >= {CLUSTER_MIN_COSINE}, got {}",
             cluster.min_cosine
         );
     }
@@ -2120,4 +2120,159 @@ fn snapshot_counts(conn: &Connection) -> BTreeMap<String, i64> {
         counts.insert(table.to_string(), count);
     }
     counts
+}
+
+#[test]
+fn suggest_rooms_sanitizes_hydrated_titles_and_wings_and_bounds_dense_candidates() {
+    let conn = open_project_database(Path::new(":memory:")).unwrap();
+    let now = "2026-11-28T10:00:00Z";
+    conn.execute(
+        "INSERT INTO rooms(name, description, created_at, updated_at) VALUES ('sec', '', ?1, ?1)",
+        params![now],
+    )
+    .unwrap();
+
+    let insert_session = |source_id: &str,
+                          handle: &str,
+                          title: &str,
+                          wing: &str,
+                          updated_at: &str,
+                          vec: &[f32]| {
+        let search_text = format!("body for {source_id}");
+        let capsule_fp = format!("fp-{source_id}");
+        conn.execute(
+            "INSERT INTO sessions(
+                source_id, project_key, adapter, source_namespace, native_id, locator,
+                fingerprint_algorithm, fingerprint_value, project_hint, started_at,
+                updated_at, health, indexed_at, native_available, session_handle, title,
+                canonical_wing
+             ) VALUES (?1, 'proj:sec', 'codex', 'sec', ?1, '', 'sha256', ?6, ?4, ?5, ?5, 'complete', ?5, 1, ?2, ?3, ?4)",
+            params![source_id, handle, title, wing, updated_at, capsule_fp],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO capsules(
+                source_id, project_key, schema_version, content_json, search_text,
+                capsule_fingerprint, byte_count, updated_at
+             ) VALUES (?1, 'proj:sec', 1, '{\"excerpts\":[]}', ?2, ?3, 16, ?4)",
+            params![source_id, search_text, capsule_fp, updated_at],
+        )
+        .unwrap();
+        let display = resolve_display_title(None, title);
+        let embed_fp = embed_fingerprint(&capsule_fp, &document_embed_text(&display, &search_text));
+        let mut blob = Vec::with_capacity(vec.len() * 4);
+        for v in vec {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        conn.execute(
+            "INSERT INTO capsule_embeddings(source_id, model, dims, capsule_fingerprint, vec, updated_at)
+             VALUES (?1, 'unit-test', ?2, ?3, ?4, ?5)",
+            params![source_id, vec.len() as i64, embed_fp, blob, updated_at],
+        )
+        .unwrap();
+    };
+
+    // Room seed member.
+    insert_session(
+        "codex:sec:seed",
+        "C1",
+        "Clean seed",
+        "/home/alice/work/sec",
+        "2026-11-28T09:00:00Z",
+        &[1.0, 0.0, 0.0, 0.0],
+    );
+    conn.execute(
+        "INSERT INTO room_members(room_name, source_id, added_at) VALUES ('sec', 'codex:sec:seed', ?1)",
+        params![now],
+    )
+    .unwrap();
+
+    // Legacy session with raw host envelope, secret credential, token URL, and raw /home path.
+    insert_session(
+        "codex:sec:legacy",
+        "C2",
+        "<environment_context><cwd>/home/alice/secret</cwd></environment_context>\nFix API_KEY=supersecretvalue at https://ghp_secret@github.com/org/repo?token=bad#access_token=frag in /home/alice/repo",
+        "/home/alice/work/beta",
+        "2026-11-28T10:00:00Z",
+        &[0.98, 0.199, 0.0, 0.0],
+    );
+
+    let report = suggest_rooms(&conn, "unit-test").unwrap();
+    assert_eq!(report.suggestions.len(), 1);
+    let s = &report.suggestions[0];
+    assert_eq!(s.canonical_wing, "~/work/beta");
+    assert!(!s.title.contains("<environment_context>"));
+    assert!(!s.title.contains("supersecretvalue"));
+    assert!(!s.title.contains("ghp_secret"));
+    assert!(!s.title.contains("access_token"));
+    assert!(!s.title.contains("/home/alice"));
+    assert!(s.title.contains("Fix API_KEY=[REDACTED:credential]"));
+    assert!(s.title.contains("https://github.com/org/repo"));
+    let rendered = render_suggest(&report);
+    let json_text = tang::embed::suggest_json(&report);
+    for output in [&rendered, &json_text] {
+        assert!(!output.contains("/home/alice"));
+        assert!(!output.contains("supersecretvalue"));
+        assert!(!output.contains("ghp_secret"));
+        assert!(!output.contains("<environment_context>"));
+    }
+
+    // Bounded candidate & edge cap check: 1,600 dense identical unassigned sessions
+    // (> MAX_CLUSTER_CANDIDATES) must stay bounded, deterministic, and fast.
+    let conn_big = open_project_database(Path::new(":memory:")).unwrap();
+    let tx = conn_big.unchecked_transaction().unwrap();
+    let dense_vec = [0.0f32, 1.0, 0.0, 0.0];
+    let mut dense_blob = Vec::with_capacity(16);
+    for v in dense_vec {
+        dense_blob.extend_from_slice(&v.to_le_bytes());
+    }
+    for idx in 0..(tang::embed::MAX_CLUSTER_CANDIDATES + 100) {
+        let sid = format!("codex:dense:{idx:04}");
+        let title = format!("Dense session {idx}");
+        let search_text = format!("dense body {idx}");
+        let fp = format!("fp-dense-{idx}");
+        let ts = format!(
+            "2026-11-{:02}T{:02}:{:02}:00Z",
+            1 + (idx / 1440) % 28,
+            (idx / 60) % 24,
+            idx % 60
+        );
+        tx.execute(
+            "INSERT INTO sessions(
+                source_id, project_key, adapter, source_namespace, native_id, locator,
+                fingerprint_algorithm, fingerprint_value, project_hint, started_at,
+                updated_at, health, indexed_at, native_available, session_handle, title,
+                canonical_wing
+             ) VALUES (?1, 'p:dense', 'codex', 'dense', ?1, '', 'sha256', ?5, 'dense', ?4, ?4, 'complete', ?4, 1, ?2, ?3, 'dense')",
+            params![sid, format!("C{idx}"), title, ts, fp],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO capsules(
+                source_id, project_key, schema_version, content_json, search_text,
+                capsule_fingerprint, byte_count, updated_at
+             ) VALUES (?1, 'p:dense', 1, '{\"excerpts\":[]}', ?2, ?3, 16, ?4)",
+            params![sid, search_text, fp, ts],
+        )
+        .unwrap();
+        let embed_fp = embed_fingerprint(&fp, &document_embed_text(&title, &search_text));
+        tx.execute(
+            "INSERT INTO capsule_embeddings(source_id, model, dims, capsule_fingerprint, vec, updated_at) VALUES (?1, 'unit-test', 4, ?2, ?3, ?4)",
+            params![sid, embed_fp, dense_blob, ts],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let dense_report = suggest_rooms(&conn_big, "unit-test").unwrap();
+    assert_eq!(
+        dense_report.emerging_clusters.len(),
+        tang::embed::DEFAULT_SUGGEST_MAX_CLUSTERS
+    );
+    for cluster in &dense_report.emerging_clusters {
+        assert_eq!(
+            cluster.members.len(),
+            tang::embed::DEFAULT_SUGGEST_MAX_CLUSTER_SIZE
+        );
+        assert!(cluster.min_cosine >= CLUSTER_MIN_COSINE - 1e-4);
+    }
 }

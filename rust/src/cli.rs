@@ -90,8 +90,8 @@ Usage:
   tang room list [--database PATH] [--json]
   tang room show ROOM [--database PATH] [--json]
   tang room --suggest [--limit N] [--min-cosine F] [--max-clusters N] [--embed-model MODEL] [--database PATH] [--json]
-  tang export bundle (ROOM | --sources TARGET...) [--prompts-only] [--first-prompt] [--out PATH] [--database PATH] [--json]
-  tang recipe (ROOM | --sources TARGET... | TARGET...) [--out PATH] [--database PATH] [--json]
+  tang export bundle (ROOM | --sources TARGET...) [--prompts-only] [--first-prompt] [--out PATH] [--force] [--database PATH] [--json]
+  tang recipe (ROOM | --sources TARGET... | TARGET...) [--out PATH] [--force] [--database PATH] [--json]
   tang wiki init [--dir PATH | --openclaw | --standalone] [--mode karpathy|obsidian] [--config PATH] [--json]
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
   tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
@@ -1118,24 +1118,30 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         ));
     }
     let catalog = open_catalog(&catalog_path)?;
-    let mut hits = recall(
-        &catalog,
-        &RecallQuery {
-            text: Some(query.as_str()).filter(|value| !value.is_empty()),
-            label: flags.label.as_deref(),
-            category: flags.category.as_deref(),
-            harness: flags.harness.as_deref(),
-            limit,
-            include_unavailable: flags.include_unavailable,
-            sort: flags.sort.as_deref(),
-        },
-    )?;
-    if flags.model.is_some() || flags.url.is_some() {
+    let recall_query = RecallQuery {
+        text: Some(query.as_str()).filter(|value| !value.is_empty()),
+        label: flags.label.as_deref(),
+        category: flags.category.as_deref(),
+        harness: flags.harness.as_deref(),
+        limit,
+        include_unavailable: flags.include_unavailable,
+        sort: flags.sort.as_deref(),
+    };
+    let hits = if flags.model.is_some() || flags.url.is_some() {
+        let candidates = crate::catalog::recall_with_candidate_cap(
+            &catalog,
+            &recall_query,
+            crate::catalog::CATALOG_METADATA_CANDIDATE_CAP,
+        )?;
         let database = index_path(&flags);
+        let mut filtered = Vec::with_capacity(usize::try_from(limit).unwrap_or(20));
         if database.is_file() {
             let index = open_project_readonly(&database)?;
-            let mut filtered = Vec::with_capacity(hits.len());
-            for hit in hits {
+            let max_hits = usize::try_from(limit).unwrap_or(0);
+            for hit in candidates {
+                if filtered.len() >= max_hits {
+                    break;
+                }
                 if crate::discovery::matches_metadata_filters(
                     &index,
                     &hit.source_id,
@@ -1145,11 +1151,11 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
                     filtered.push(hit);
                 }
             }
-            hits = filtered;
-        } else {
-            hits.clear();
         }
-    }
+        filtered
+    } else {
+        recall(&catalog, &recall_query)?
+    };
     if flags.json {
         writeln!(stdout, "{}", recall_json(flags.query.as_deref(), &hits)).map_err(io_error)?;
     } else if hits.is_empty() {
@@ -1183,6 +1189,12 @@ fn recall_hybrid(
         return Err(TangError::new(
             "hybrid-sort-conflict",
             "--hybrid ranks by fused score only and cannot be combined with --sort recent.",
+        ));
+    }
+    if flags.model.is_some() || flags.url.is_some() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "--hybrid cannot be combined with --model or --url.",
         ));
     }
     if flags.label.is_some() || flags.category.is_some() || flags.harness.is_some() {
@@ -1808,25 +1820,26 @@ const EXPORT_HELP: &str = "\
 Tang export commands
 
 Usage:
-  tang export bundle (ROOM | --sources TARGET...) [--prompts-only] [--first-prompt] [--out PATH] [--database PATH] [--json]
+  tang export bundle (ROOM | --sources TARGET...) [--prompts-only] [--first-prompt] [--out PATH] [--force] [--database PATH] [--json]
 
 Notes:
   - Emits a deterministic, envelope-stripped, redacted Markdown source bundle with Recreation Metadata.
   - --prompts-only keeps only user-turn excerpts and strips assistant chatter.
   - --first-prompt implies --prompts-only and keeps only the first user prompt per source (falling back to session_metadata.first_prompt if needed).
-  - Refuses symlink targets when writing to --out.
+  - Refuses symlink targets and symlinked ancestor directories when writing to --out, and refuses to overwrite existing files unless --force is passed.
 ";
 
 const RECIPE_HELP: &str = "\
 Tang recipe command (copy-ready Recreation Cards)
 
 Usage:
-  tang recipe (ROOM | --sources TARGET... | TARGET...) [--out PATH] [--database PATH] [--json]
+  tang recipe (ROOM | --sources TARGET... | TARGET...) [--out PATH] [--force] [--database PATH] [--json]
 
 Notes:
   - Accepts an existing Room name, --sources TARGET..., or direct positional session target(s) (handle, <wing>/<HANDLE>, or source_id).
+  - A single positional argument matching an existing Room resolves to that Room first; pass --sources TARGET... to force session-handle resolution.
   - Emits copy-ready Markdown Recreation Cards (models, git state, verbatim redacted opening prompt plus any #prompt/#benchmark-prompt turns, attachments, sanitized URLs, tokens/cost) or structured JSON (schema_version: 1).
-  - Refuses symlink targets when writing to --out.
+  - Refuses symlink targets and symlinked ancestor directories when writing to --out, and refuses to overwrite existing files unless --force is passed.
 ";
 
 const WIKI_HELP: &str = "\
@@ -2427,7 +2440,7 @@ fn parse_bundle_cli_flags(args: &[String], allow_wiki_opts: bool) -> Result<Bund
         } else if allow_wiki_opts && flag_matches(arg, "--config") {
             let value = flag_value(args, &mut index, "--config")?.expect("matched --config");
             flags.config = Some(PathBuf::from(value));
-        } else if allow_wiki_opts && flag_matches(arg, "--force") {
+        } else if flag_matches(arg, "--force") {
             flags.force = true;
         } else if arg.starts_with('-') {
             return Err(TangError::new(
@@ -2499,7 +2512,12 @@ fn export_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
                 excerpt_filter,
             )?;
             if let Some(ref out_path) = flags.out {
-                crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None, true)?;
+                crate::rooms::write_output_no_symlink(
+                    out_path,
+                    &bundle.markdown,
+                    None,
+                    flags.force,
+                )?;
             }
             if flags.json {
                 writeln!(
@@ -2533,6 +2551,7 @@ struct RecipeCliFlags {
     sources: Vec<String>,
     out: Option<PathBuf>,
     database: Option<PathBuf>,
+    force: bool,
     json: bool,
     help: bool,
 }
@@ -2544,6 +2563,8 @@ fn parse_recipe_cli_flags(args: &[String]) -> Result<RecipeCliFlags> {
         let arg = &args[index];
         if arg == "--json" {
             flags.json = true;
+        } else if arg == "--force" {
+            flags.force = true;
         } else if arg == "--help" || arg == "-h" {
             flags.help = true;
         } else if arg == "--sources" {
@@ -2607,7 +2628,7 @@ fn recipe_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
     let database = flags.database.unwrap_or_else(global_index_path);
     let bundle = crate::rooms::build_recipe(&database, &selection)?;
     if let Some(ref out_path) = flags.out {
-        crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None, true)?;
+        crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None, flags.force)?;
     }
     if flags.json {
         writeln!(

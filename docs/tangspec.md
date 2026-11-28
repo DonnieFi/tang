@@ -413,11 +413,11 @@ Schema `user_version` is 11 (`INDEX_SCHEMA_VERSION`), not 8. FTS5 uses `porter u
 
 Rooms are many-to-many rows in `~/.tang/index.db` (`rooms`, `room_members`), keyed by `source_id`. They group topics across projects. They do not create `continuation_edges`. `tang join` and `tang link` still record a continuation only inside one project.
 
-During indexing, standalone `#prompt` and `#benchmark-prompt` tags in user turns (ignoring fenced code blocks) auto-enroll sessions into the `prompts` and `benchmark-prompts` Rooms without creating `continuation_edges`. `tang recall` and `tang search` support `--model SUBSTR` and `--url SUBSTR` filters against `session_metadata`.
+During indexing, standalone `#prompt` and `#benchmark-prompt` tags in user turns (ignoring fenced code blocks, inline code spans, and Markdown link destinations) auto-enroll sessions into the `prompts` and `benchmark-prompts` Rooms without creating `continuation_edges`. `tang recall` and `tang search` support `--model SUBSTR` and `--url SUBSTR` filters against `session_metadata` (and `--hybrid` rejects `--model` and `--url`).
 
-`tang recipe` emits deterministic, redacted Markdown Recreation Cards (or `schema_version: 1` JSON) for an existing Room or direct session target(s), and `tang export bundle` supports `--prompts-only` and `--first-prompt` (where `--first-prompt` implies `--prompts-only`) while exposing hydrated `session_metadata`.
+`tang recipe` emits deterministic, redacted Markdown Recreation Cards (or `schema_version: 1` JSON) for an existing Room or direct session target(s): a single positional argument matching an existing Room resolves to that Room first, and `--sources` forces session-handle resolution. Both `tang recipe --out` and `tang export bundle --out` refuse symlink targets and symlinked ancestors, and default to exclusive creation (`file-exists`) unless `--force` is passed. `tang export bundle` also supports `--prompts-only` and `--first-prompt` (where `--first-prompt` implies `--prompts-only`) while exposing hydrated `session_metadata`.
 
-`tang room --suggest` is read-only and bounded (`--limit`, `--min-cosine`, `--max-clusters`) using complete-linkage clustering to avoid single-linkage chaining. It does not write rooms, members, or edges.
+`tang room --suggest` is read-only and bounded (`--limit`, `--min-cosine`, `--max-clusters`, plus deterministic candidate and edge caps) using greedy all-pairs-threshold clustering (every added member must meet `>= cluster_min_cosine` against all existing cluster members, preventing transitive chaining). It does not write rooms, members, or edges.
 
 ### Wiki (optional)
 
@@ -425,7 +425,7 @@ The wiki is not required. `tang wiki init` stores a Markdown folder in `~/.tang/
 
 ### Embeddings (optional)
 
-Embeddings are opt-in. Default `tang recall` and `tang search` are FTS5. They do not contact Ollama, do not require a daemon, and do not use the network. `tang index --embed` talks only to loopback Ollama, default model `nomic-embed-text`, default endpoint `http://127.0.0.1:11434`. Vectors live in `capsule_embeddings`. `tang recall --hybrid` fuses FTS5 with in-process cosine similarity (reciprocal rank fusion). If embeddings for that model are missing, it errors. It does not silently fall back to FTS5. `--hybrid` cannot be combined with `--sort recent`.
+Embeddings are opt-in. Default `tang recall` and `tang search` use indexed text recall (SQLite FTS5, keeping the legacy SQLite fallback for pre-FTS indexes). They do not contact Ollama, do not require a daemon, and do not use the network. `tang index --embed` talks only to loopback Ollama, default model `nomic-embed-text`, default endpoint `http://127.0.0.1:11434`. Vectors live in `capsule_embeddings`. `tang recall --hybrid` fuses FTS5 with in-process cosine similarity (reciprocal rank fusion). If embeddings for that model are missing, it errors. It does not silently fall back to FTS5. `--hybrid` cannot be combined with `--sort recent`, `--model`, or `--url`.
 
 ### Unchanged
 

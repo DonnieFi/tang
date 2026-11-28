@@ -10,7 +10,7 @@
 
 Tang is a single local Rust CLI that indexes your coding-agent history into one SQLite database (`~/.tang/index.db`) so you can search past work in milliseconds, group cross-project topics into Rooms, track a Markdown wiki for staleness, and hand off work across tools—without ever modifying native logs.
 
-Supported readers: **Codex**, **Grok**, **OpenCode**, **Cursor**, **Claude Code**, **Antigravity**, and **OpenClaw**. Default recall is pure SQLite FTS5—no daemon, no network, no API keys.
+Supported readers: **Codex**, **Grok**, **OpenCode**, **Cursor**, **Claude Code**, **Antigravity**, and **OpenClaw**. Default recall is indexed text recall (SQLite FTS5, with a legacy SQLite fallback for pre-FTS indexes)—no daemon, no network, no API keys, no Ollama contact.
 
 </td>
 <td width="32%" align="right" valign="top">
@@ -86,9 +86,9 @@ Linux is the tested platform. This tree makes no macOS or Windows claim. Crate/C
 | Command | What it does |
 |---|---|
 | `tang room add\|remove\|list\|show` | Manage many-to-many cross-project topic Rooms keyed by `source_id`. User turns tagged `#prompt` or `#benchmark-prompt` auto-enroll into `prompts` / `benchmark-prompts` on index. Never creates continuation edges |
-| `tang room --suggest [--limit N] [--min-cosine F] [--max-clusters N]` | Read-only bounded centroid alignment, drift flags, and complete-linkage emerging clusters over local embeddings (defaults: `--limit 10`, `--min-cosine 0.72`, `--max-clusters 10`) |
-| `tang export bundle (ROOM \| --sources ...) [--prompts-only] [--first-prompt]` | Emit a deterministic, redacted Markdown source bundle with Recreation Metadata. `--prompts-only` strips assistant chatter; `--first-prompt` implies `--prompts-only` and keeps only the opening prompt per source |
-| `tang recipe (ROOM \| --sources TARGET... \| TARGET...) [--out PATH] [--json]` | Emit copy-ready Markdown Recreation Cards (or `schema_version: 1` JSON) with models, git state, verbatim redacted opening prompt + `#prompt`/`#benchmark-prompt` turns, attachments, sanitized URLs, and tokens/cost |
+| `tang room --suggest [--limit N] [--min-cosine F] [--max-clusters N]` | Read-only bounded centroid alignment, drift flags, and greedy all-pairs-threshold emerging clusters over local embeddings (every added member meets `>= cluster_min_cosine` against all existing members to prevent transitive chaining; defaults: `--limit 10`, `--min-cosine 0.72`, `--max-clusters 10`) |
+| `tang export bundle (ROOM \| --sources ...) [--prompts-only] [--first-prompt] [--out PATH] [--force]` | Emit a deterministic, redacted Markdown source bundle with Recreation Metadata. `--prompts-only` strips assistant chatter; `--first-prompt` implies `--prompts-only` and keeps only the opening prompt per source. `--out` refuses symlinks (including symlinked ancestors) and refuses to overwrite existing files unless `--force` is passed |
+| `tang recipe (ROOM \| --sources TARGET... \| TARGET...) [--out PATH] [--force] [--json]` | Emit copy-ready Markdown Recreation Cards (or `schema_version: 1` JSON) with models, git state, verbatim redacted opening prompt + `#prompt`/`#benchmark-prompt` turns, attachments, sanitized URLs, and tokens/cost. A single positional matching an existing Room resolves to that Room first (`--sources` forces session-handle resolution); `--out` refuses symlinks and requires `--force` to overwrite |
 | `tang wiki init` | Configure a portable Markdown wiki directory (`karpathy` or `obsidian` mode) in `~/.tang/config.toml` |
 | `tang wiki draft (ROOM \| --sources ...)` | Emit a deterministic `status: draft` Markdown scaffold with verified `tang_sources` fingerprints (zero LLM prose) |
 | `tang wiki sync` / `tang wiki queue` | Strictly read-only scan of wiki frontmatter into `wiki_refs`; list stale and unwikified sessions |
@@ -124,7 +124,7 @@ That Multiverse card is live `tang demo --svg --width 120` output (regenerate wi
 - **One derived index:** `~/.tang/index.db` (mode `0600`, user-only parent directory where POSIX permissions apply; schema `user_version` 11 with `session_metadata`). `~/.tang/catalog.db` is created only by `tang catalog sync`.
 - **Native logs stay read-only:** Tang never writes to harness transcripts; `tang purge` deletes derived rows only.
 - **Bounded & redacted:** Capsules hold at most 8 KiB of visible text with leading host wrappers stripped and secrets, tokens, and home paths redacted before storage or export.
-- **Zero-daemon default recall:** `tang recall` and `tang search` read SQLite FTS5 only and never contact Ollama or the network. Opt-in embeddings (`tang index --embed`, `tang recall --hybrid`) refuse non-loopback endpoints.
+- **Zero-daemon default recall:** `tang recall` and `tang search` use indexed text recall (SQLite FTS5, keeping the legacy SQLite fallback for pre-FTS indexes) and never contact Ollama or the network. Opt-in embeddings (`tang index --embed`, `tang recall --hybrid`) refuse non-loopback endpoints.
 - **Deterministic overnight pipeline:** `tang index --all && tang wiki sync && tang wiki lint` runs in pure Rust with zero LLM calls; synthesis happens only when you ask.
 
 Specifications and design history:

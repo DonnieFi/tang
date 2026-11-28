@@ -42,7 +42,7 @@ Need the newest discussion first instead of keyword relevance? Add `--sort recen
 tang recall "edo" --sort recent
 ```
 
-Default `tang recall` and `tang search` read SQLite FTS5 only—they never open native logs and never contact Ollama.
+Default `tang recall` and `tang search` use indexed text recall (SQLite FTS5, keeping the legacy SQLite fallback for pre-FTS indexes)—they never open native logs and never contact Ollama.
 
 ---
 
@@ -150,28 +150,30 @@ tang recall "animated samurai swordfight cherry blossom clip"
 # Opt-in --hybrid (FTS5 + local cosine RRF) -> recovers C222 + O3 in ~120 ms
 tang recall "animated samurai swordfight cherry blossom clip" --hybrid
 
-# Read-only centroid alignment, drift flags, and emerging topic clusters
+# Read-only centroid alignment, drift flags, and greedy all-pairs-threshold emerging clusters
 tang room --suggest
 ```
 
-Default `tang recall` and `tang search` remain 100% pure FTS5 even after embeddings are stored—`--hybrid` is always explicit.
+Default `tang recall` and `tang search` remain on indexed text recall (SQLite FTS5, with the legacy SQLite fallback for pre-FTS indexes) and never contact Ollama even after embeddings are stored—`--hybrid` is always explicit.
 
 ---
 
 ## 7. Capture & replay benchmark prompts (`#benchmark-prompt`, `tang recipe`)
 
-When you want to replay a prompt across newer models without digging through old transcripts, include `#prompt` or `#benchmark-prompt` in a user turn (outside fenced code blocks). On the next `tang index --all`, Tang automatically records recreation metadata in `session_metadata` and enrolls the session into the `prompts` (and `benchmark-prompts`) Room—without creating continuation edges.
+When you want to replay a prompt across newer models without digging through old transcripts, include `#prompt` or `#benchmark-prompt` in a user turn (outside fenced code blocks, inline code spans, and Markdown link destinations). On the next `tang index --all`, Tang automatically records recreation metadata in `session_metadata` and enrolls the session into the `prompts` (and `benchmark-prompts`) Room—without creating continuation edges.
 
 ```bash
 # Find prior runs that used a specific model (or referenced a URL)
 tang recall --model "gpt-6.1" "edo"
 
 # Print a copy-ready Recreation Card for a Room or direct session handle
+# (a single positional matching an existing Room resolves to that Room first;
+# pass --sources TARGET... to force session-handle resolution)
 tang recipe benchmark-prompts
-tang recipe workspace/C222 --out /tmp/c222-recipe.md
+tang recipe workspace/C222 --out /tmp/c222-recipe.md  # pass --force to overwrite an existing file
 
 # Export only the user prompts (stripping assistant chatter) or just opening prompts
-tang export bundle benchmark-prompts --prompts-only --out /tmp/benchmark-prompts.md
+tang export bundle benchmark-prompts --prompts-only --out /tmp/benchmark-prompts.md  # pass --force to overwrite
 tang export bundle benchmark-prompts --first-prompt --json
 ```
 

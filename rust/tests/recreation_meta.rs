@@ -1025,3 +1025,165 @@ fn cursor_antigravity_and_v5_checkpoint_invalidation_populate_metadata() {
         json!(["cursor-composer-2"])
     );
 }
+
+#[test]
+fn hybrid_recall_rejects_model_and_url_before_checking_embeddings_or_ollama() {
+    let root = scratch("hybrid-reject-meta");
+    let missing_db = root.join("does-not-exist.db");
+
+    for flag in ["--model", "--url"] {
+        let mut stdout = Vec::new();
+        let err = run_with(
+            &[
+                "recall".into(),
+                "edo".into(),
+                "--hybrid".into(),
+                flag.into(),
+                "gpt-6.1".into(),
+                "--embed-endpoint".into(),
+                "http://127.0.0.1:1".into(),
+                "--database".into(),
+                missing_db.display().to_string(),
+            ],
+            &mut stdout,
+        )
+        .expect_err("--hybrid with --model/--url must fail immediately");
+        assert_eq!(err.code, "invalid-argument");
+        assert!(
+            err.message
+                .contains("--hybrid cannot be combined with --model or --url"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn catalog_recall_with_label_and_model_filters_before_applying_limit() {
+    let root = scratch("catalog-limit-order");
+    let project_dir = root.join("proj");
+    fs::create_dir_all(&project_dir).unwrap();
+    let db_path = root.join("index.db");
+    let catalog_path = root.join("catalog.db");
+
+    let codex_home = root.join("codex");
+    // Create 4 sessions: the 3 newest use gpt-5, while the oldest uses target-model-9.
+    for (idx, (ts, model)) in [
+        ("2026-11-28T10:00:00Z", "target-model-9"),
+        ("2026-11-28T11:00:00Z", "gpt-5"),
+        ("2026-11-28T12:00:00Z", "gpt-5"),
+        ("2026-11-28T13:00:00Z", "gpt-5"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = codex_home.join(format!(
+            "sessions/2026/11/28/rollout-2026-11-28T1{idx}-00-00-019f7000-0000-7000-8000-00000000000{idx}.jsonl"
+        ));
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let lines = [
+            json!({
+                "timestamp": ts,
+                "type": "session_meta",
+                "payload": {
+                    "id": format!("019f7000-0000-7000-8000-00000000000{idx}"),
+                    "timestamp": ts,
+                    "cwd": project_dir.display().to_string(),
+                    "cli_version": "0.145.0"
+                }
+            }),
+            json!({
+                "timestamp": ts,
+                "type": "turn_context",
+                "payload": { "model": model }
+            }),
+            json!({
+                "timestamp": ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": format!("Run benchmark case {idx}") }]
+                }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&log, body).unwrap();
+    }
+
+    let _ = run_json(&[
+        "index".into(),
+        "--cwd".into(),
+        project_dir.display().to_string(),
+        "--database".into(),
+        db_path.display().to_string(),
+        "--codex-home".into(),
+        codex_home.display().to_string(),
+        "--json".into(),
+    ]);
+    let _ = run_json(&[
+        "catalog".into(),
+        "sync".into(),
+        "--cwd".into(),
+        project_dir.display().to_string(),
+        "--database".into(),
+        db_path.display().to_string(),
+        "--catalog".into(),
+        catalog_path.display().to_string(),
+        "--json".into(),
+    ]);
+    // Label all 4 catalog handles with 'bench'.
+    let cat_db = Connection::open(&catalog_path).unwrap();
+    let mut stmt = cat_db
+        .prepare("SELECT catalog_handle FROM catalog_sessions ORDER BY catalog_handle")
+        .unwrap();
+    let handles: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    drop(stmt);
+    drop(cat_db);
+    assert_eq!(handles.len(), 4);
+    for handle in handles {
+        let mut out = Vec::new();
+        run_with(
+            &[
+                "label".into(),
+                "add".into(),
+                handle,
+                "bench".into(),
+                "--catalog".into(),
+                catalog_path.display().to_string(),
+            ],
+            &mut out,
+        )
+        .unwrap();
+    }
+
+    // With --limit 1 and --label bench --model target-model-9, the filter MUST run
+    // BEFORE applying limit so the 4th/oldest session is still returned!
+    let filtered = run_json(&[
+        "recall".into(),
+        "--label".into(),
+        "bench".into(),
+        "--model".into(),
+        "target-model-9".into(),
+        "--limit".into(),
+        "1".into(),
+        "--catalog".into(),
+        catalog_path.display().to_string(),
+        "--database".into(),
+        db_path.display().to_string(),
+        "--json".into(),
+    ]);
+    assert_eq!(filtered["result_count"], 1);
+    assert!(filtered["results"][0]["source_id"]
+        .as_str()
+        .unwrap()
+        .ends_with("000000000000"));
+}

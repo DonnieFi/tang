@@ -257,6 +257,32 @@ pub fn recall(catalog: &Connection, query: &RecallQuery<'_>) -> Result<Vec<Recal
             "Recall limit must be between 1 and 100.",
         ));
     }
+    recall_with_fetch_limit(catalog, query, query.limit)
+}
+
+/// Maximum number of catalog candidates scanned before applying index-side
+/// metadata filters (`--model` / `--url`) and truncating to `query.limit`.
+pub const CATALOG_METADATA_CANDIDATE_CAP: i64 = 1_000;
+
+pub fn recall_with_candidate_cap(
+    catalog: &Connection,
+    query: &RecallQuery<'_>,
+    candidate_cap: i64,
+) -> Result<Vec<RecallHit>> {
+    if !(1..=100).contains(&query.limit) {
+        return Err(TangError::new(
+            "invalid-limit",
+            "Recall limit must be between 1 and 100.",
+        ));
+    }
+    recall_with_fetch_limit(catalog, query, candidate_cap.max(query.limit))
+}
+
+fn recall_with_fetch_limit(
+    catalog: &Connection,
+    query: &RecallQuery<'_>,
+    fetch_limit: i64,
+) -> Result<Vec<RecallHit>> {
     let sort = crate::discovery::SortMode::parse_opt(query.sort)?;
     let text = query.text.map(str::trim).filter(|value| !value.is_empty());
     let label = match query.label {
@@ -360,7 +386,7 @@ pub fn recall(catalog: &Connection, query: &RecallQuery<'_>) -> Result<Vec<Recal
              LIMIT ?"
         )
     };
-    params.push(Bound::Int(query.limit));
+    params.push(Bound::Int(fetch_limit));
     let mut statement = catalog.prepare(&sql).map_err(map_recall)?;
     let mut rows = statement
         .query(rusqlite::params_from_iter(params.iter()))

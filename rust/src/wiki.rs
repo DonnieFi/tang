@@ -2763,7 +2763,10 @@ fn yaml_flow_string_list(items: &[String]) -> String {
 }
 
 fn escape_wiki_table_cell(text: &str) -> String {
-    text.replace('|', "\\|")
+    text.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
         .replace('`', "'")
         .replace("[[", "[\\[")
 }
