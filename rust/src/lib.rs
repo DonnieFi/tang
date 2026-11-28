@@ -28,6 +28,7 @@ pub mod project;
 pub mod project_purge;
 pub mod redact;
 pub mod resume;
+pub mod rooms;
 pub mod skill_install;
 pub mod stats;
 pub mod summary;

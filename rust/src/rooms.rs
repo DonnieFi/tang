@@ -1,0 +1,1578 @@
+//! Cross-project, cross-harness Rooms (many-to-many topic bundles) and
+//! deterministic, redacted Markdown source bundle export.
+//!
+//! Room membership is stored in `~/.tang/index.db` (`rooms` and `room_members`
+//! tables, keyed by globally unique `source_id`) and indexed into
+//! `capsules_fts.labels` via `sync_session_fts`. Rooms NEVER create
+//! `continuation_edges`, keeping `tang join`'s strict same-project DAG intact.
+
+use crate::catalog::open_project_readonly;
+use crate::context_pack::UNTRUSTED_NOTICE;
+use crate::envelope::{is_host_envelope, strip_leading_host_envelopes};
+use crate::error::{storage, Result, TangError};
+use crate::index_store::{open_project_database, sync_session_fts};
+use crate::project::normalize_hint;
+use crate::redact::{redact, ContentKind};
+use crate::timeutil::rfc3339_now;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path};
+
+const MAX_ROOM_NAME_LEN: usize = 64;
+const MAX_EXCERPTS_PER_SESSION: usize = 100;
+const MAX_EXCERPT_CHARS: usize = 8_000;
+const MAX_TITLE_CHARS: usize = 192;
+const TRUNCATION_MARKER: &str = "…[Truncated]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomMember {
+    pub source_id: String,
+    pub handle: String,
+    pub project_qualified_handle: String,
+    pub harness: String,
+    pub wing: String,
+    pub wing_slug: String,
+    pub project_key: String,
+    pub title: String,
+    pub updated_at: String,
+    pub added_at: String,
+    pub capsule_fingerprint: String,
+    pub native_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomSummary {
+    pub name: String,
+    pub description: String,
+    pub member_count: usize,
+    pub wings: Vec<String>,
+    pub harnesses: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomDetail {
+    pub name: String,
+    pub description: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub wings: Vec<String>,
+    pub harnesses: Vec<String>,
+    pub members: Vec<RoomMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomAddResult {
+    pub room: String,
+    pub added: usize,
+    pub existing: usize,
+    pub members: Vec<RoomMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomRemoveResult {
+    pub room: String,
+    pub removed: usize,
+    pub removed_source_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedExcerpt {
+    pub ordinal: u32,
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSource {
+    pub member: RoomMember,
+    pub excerpts: Vec<ExportedExcerpt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleSelection {
+    Room(String),
+    Sources(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportBundle {
+    pub room: Option<String>,
+    pub wings: Vec<String>,
+    pub harnesses: Vec<String>,
+    pub sources: Vec<ExportedSource>,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone)]
+struct RawSessionRow {
+    source_id: String,
+    project_key: String,
+    adapter: String,
+    handle: String,
+    title: String,
+    canonical_wing: String,
+    project_hint: String,
+    updated_at: String,
+    added_at: String,
+    locator: String,
+    capsule_fingerprint: String,
+    content_json: Option<String>,
+    native_available: bool,
+}
+
+/// Normalize and validate a Room name: trimmed, lowercase, ASCII slug-safe
+/// (`[a-z0-9][a-z0-9_-]{0,63}`). Rejects invalid characters with `invalid-room`.
+pub fn normalize_room_name(raw: &str) -> Result<String> {
+    let room = raw.trim().to_ascii_lowercase();
+    let mut chars = room.chars();
+    let Some(first) = chars.next() else {
+        return Err(TangError::new(
+            "invalid-room",
+            "Room name must be non-empty and use lowercase letters, digits, '-' or '_'.",
+        ));
+    };
+    if room.len() > MAX_ROOM_NAME_LEN
+        || !(first.is_ascii_lowercase() || first.is_ascii_digit())
+        || !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+    {
+        return Err(TangError::new(
+            "invalid-room",
+            format!(
+                "Invalid room name '{raw}'. Room names must start with a letter or digit, contain only lowercase letters, digits, '-' or '_', and be at most {MAX_ROOM_NAME_LEN} characters."
+            ),
+        ));
+    }
+    Ok(room)
+}
+
+/// Add one or more sessions to a Room inside a single transaction and refresh
+/// `capsules_fts` via `sync_session_fts` so Room names boost FTS5 recall.
+/// Never modifies `continuation_edges`.
+pub fn add_to_room(
+    database_path: &Path,
+    room_name: &str,
+    targets: &[String],
+    description: Option<&str>,
+) -> Result<RoomAddResult> {
+    let room = normalize_room_name(room_name)?;
+    if targets.is_empty() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "Provide at least one session target to add to the room.",
+        ));
+    }
+    require_index_database(database_path)?;
+
+    let mut conn = open_project_database(database_path)?;
+    let now = rfc3339_now();
+    let clean_description = description
+        .map(|d| single_line(&redact(d, ContentKind::DisplayMetadata)))
+        .filter(|d| !d.is_empty());
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+
+    let mut resolved = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for target in targets {
+        let mut row = resolve_session_target(&tx, target)?;
+        if seen_ids.insert(row.source_id.clone()) {
+            row.added_at = now.clone();
+            resolved.push(row);
+        }
+    }
+
+    if let Some(desc) = clean_description {
+        tx.execute(
+            "INSERT INTO rooms(name, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(name) DO UPDATE SET
+                description = excluded.description,
+                updated_at = excluded.updated_at",
+            rusqlite::params![room, desc, now],
+        )
+        .map_err(storage)?;
+    } else {
+        tx.execute(
+            "INSERT INTO rooms(name, description, created_at, updated_at)
+             VALUES (?1, '', ?2, ?2)
+             ON CONFLICT(name) DO UPDATE SET
+                updated_at = excluded.updated_at",
+            rusqlite::params![room, now],
+        )
+        .map_err(storage)?;
+    }
+
+    let mut added = 0usize;
+    let mut existing = 0usize;
+    for row in &resolved {
+        let changed = tx
+            .execute(
+                "INSERT INTO room_members(room_name, source_id, added_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(room_name, source_id) DO NOTHING",
+                rusqlite::params![room, row.source_id, now],
+            )
+            .map_err(storage)?;
+        if changed > 0 {
+            added += 1;
+        } else {
+            existing += 1;
+        }
+        sync_session_fts(&tx, &row.source_id)?;
+    }
+
+    tx.commit().map_err(storage)?;
+
+    let members = build_room_members(&resolved);
+    Ok(RoomAddResult {
+        room,
+        added,
+        existing,
+        members,
+    })
+}
+
+/// Remove one or more sessions from a Room and refresh `capsules_fts` via
+/// `sync_session_fts`.
+pub fn remove_from_room(
+    database_path: &Path,
+    room_name: &str,
+    targets: &[String],
+) -> Result<RoomRemoveResult> {
+    let room = normalize_room_name(room_name)?;
+    if targets.is_empty() {
+        return Err(TangError::new(
+            "invalid-argument",
+            "Provide at least one session target to remove from the room.",
+        ));
+    }
+    require_index_database(database_path)?;
+
+    let mut conn = open_project_database(database_path)?;
+    let now = rfc3339_now();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+
+    let room_exists: Option<i64> = tx
+        .query_row("SELECT 1 FROM rooms WHERE name = ?1", [&room], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(storage)?;
+    if room_exists.is_none() {
+        return Err(TangError::new(
+            "room-not-found",
+            format!("Room '{room}' does not exist."),
+        ));
+    }
+
+    let mut source_ids = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for target in targets {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(TangError::new(
+                "invalid-session",
+                "Session target must not be empty.",
+            ));
+        }
+        // Allow removing an exact source_id that exists in room_members even
+        // if its session row was later purged.
+        let direct_member: Option<String> = tx
+            .query_row(
+                "SELECT source_id FROM room_members WHERE room_name = ?1 AND source_id = ?2",
+                rusqlite::params![room, trimmed],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let source_id = match direct_member {
+            Some(id) => id,
+            None => resolve_session_target(&tx, trimmed)?.source_id,
+        };
+        if seen_ids.insert(source_id.clone()) {
+            source_ids.push(source_id);
+        }
+    }
+
+    let mut removed_source_ids = Vec::new();
+    for source_id in source_ids {
+        let changed = tx
+            .execute(
+                "DELETE FROM room_members WHERE room_name = ?1 AND source_id = ?2",
+                rusqlite::params![room, source_id],
+            )
+            .map_err(storage)?;
+        if changed > 0 {
+            removed_source_ids.push(source_id.clone());
+            sync_session_fts(&tx, &source_id)?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE rooms SET updated_at = ?1 WHERE name = ?2",
+        rusqlite::params![now, room],
+    )
+    .map_err(storage)?;
+
+    tx.commit().map_err(storage)?;
+
+    Ok(RoomRemoveResult {
+        room,
+        removed: removed_source_ids.len(),
+        removed_source_ids,
+    })
+}
+
+/// List all rooms with member counts and distinct Wings/harnesses.
+pub fn list_rooms(database_path: &Path) -> Result<Vec<RoomSummary>> {
+    require_index_database(database_path)?;
+    let conn = open_project_readonly(database_path)?;
+    if !table_exists(&conn, "rooms")? {
+        return Ok(Vec::new());
+    }
+
+    let mut room_stmt = conn
+        .prepare(
+            "SELECT name, COALESCE(description, ''), created_at, updated_at
+             FROM rooms
+             ORDER BY name ASC",
+        )
+        .map_err(storage)?;
+    let room_rows = room_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    drop(room_stmt);
+
+    let has_members = table_exists(&conn, "room_members")?;
+    let mut members_by_room: HashMap<String, Vec<RawSessionRow>> = HashMap::new();
+    if has_members {
+        let sql = session_select_sql(
+            &conn,
+            "JOIN room_members AS rm ON rm.source_id = s.source_id",
+            "rm.added_at",
+            "ORDER BY rm.room_name ASC, s.updated_at DESC, s.source_id ASC",
+            true,
+        )?;
+        let mut stmt = conn.prepare(&sql).map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let room_name: String = row.get(0)?;
+                let raw = map_raw_session(row, 1)?;
+                Ok((room_name, raw))
+            })
+            .map_err(storage)?;
+        for item in rows {
+            let (room_name, raw) = item.map_err(storage)?;
+            members_by_room.entry(room_name).or_default().push(raw);
+        }
+    }
+
+    let mut summaries = Vec::with_capacity(room_rows.len());
+    for (name, description, created_at, updated_at) in room_rows {
+        let raw_members = members_by_room.remove(&name).unwrap_or_default();
+        let members = build_room_members(&raw_members);
+        let (wings, harnesses) = summarize_wings_and_harnesses(&members);
+        summaries.push(RoomSummary {
+            name,
+            description: redact(&description, ContentKind::DisplayMetadata),
+            member_count: members.len(),
+            wings,
+            harnesses,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(summaries)
+}
+
+/// Show a single Room and all of its members with project-qualified handles,
+/// harnesses, titles, timestamps, and `capsule_fingerprint`.
+pub fn show_room(database_path: &Path, room_name: &str) -> Result<RoomDetail> {
+    let room = normalize_room_name(room_name)?;
+    require_index_database(database_path)?;
+    let conn = open_project_readonly(database_path)?;
+    if !table_exists(&conn, "rooms")? {
+        return Err(TangError::new(
+            "room-not-found",
+            format!("Room '{room}' does not exist."),
+        ));
+    }
+    let meta: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT COALESCE(description, ''), created_at, updated_at
+             FROM rooms WHERE name = ?1",
+            [&room],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((description, created_at, updated_at)) = meta else {
+        return Err(TangError::new(
+            "room-not-found",
+            format!("Room '{room}' does not exist."),
+        ));
+    };
+
+    let raw_members = load_room_raw_members(&conn, &room, false)?;
+    let members = build_room_members(&raw_members);
+    let (wings, harnesses) = summarize_wings_and_harnesses(&members);
+
+    Ok(RoomDetail {
+        name: room,
+        description: redact(&description, ContentKind::DisplayMetadata),
+        created_at,
+        updated_at,
+        wings,
+        harnesses,
+        members,
+    })
+}
+
+/// Load selected sessions (either from a Room or explicit `--sources`) along
+/// with their envelope-stripped, redacted visible excerpts. Shared by
+/// `tang export bundle` and `tang wiki draft`.
+pub fn load_bundle_sources(
+    database_path: &Path,
+    selection: &BundleSelection,
+) -> Result<(Option<String>, Vec<ExportedSource>)> {
+    require_index_database(database_path)?;
+    let conn = open_project_readonly(database_path)?;
+
+    let (room_name, raw_rows) = match selection {
+        BundleSelection::Room(raw_room) => {
+            let room = normalize_room_name(raw_room)?;
+            if !table_exists(&conn, "rooms")? {
+                return Err(TangError::new(
+                    "room-not-found",
+                    format!("Room '{room}' does not exist."),
+                ));
+            }
+            let exists: Option<i64> = conn
+                .query_row("SELECT 1 FROM rooms WHERE name = ?1", [&room], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(storage)?;
+            if exists.is_none() {
+                return Err(TangError::new(
+                    "room-not-found",
+                    format!("Room '{room}' does not exist."),
+                ));
+            }
+            let rows = load_room_raw_members(&conn, &room, true)?;
+            if rows.is_empty() {
+                return Err(TangError::new(
+                    "empty-room",
+                    format!("Room '{room}' has no member sessions."),
+                ));
+            }
+            (Some(room), rows)
+        }
+        BundleSelection::Sources(targets) => {
+            if targets.is_empty() {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "Provide a room name or at least one target with --sources.",
+                ));
+            }
+            let mut rows = Vec::new();
+            let mut seen = HashSet::new();
+            for target in targets {
+                let row = resolve_session_target(&conn, target)?;
+                if seen.insert(row.source_id.clone()) {
+                    rows.push(row);
+                }
+            }
+            (None, rows)
+        }
+    };
+
+    let members = build_room_members(&raw_rows);
+    let mut exported = Vec::with_capacity(members.len());
+    for (raw, member) in raw_rows.into_iter().zip(members) {
+        let excerpts = extract_clean_excerpts(&raw);
+        exported.push(ExportedSource { member, excerpts });
+    }
+    Ok((room_name, exported))
+}
+
+/// Build a deterministic, redacted Markdown source bundle from a Room or
+/// explicit session targets.
+pub fn build_export_bundle(
+    database_path: &Path,
+    selection: &BundleSelection,
+) -> Result<ExportBundle> {
+    let (room, sources) = load_bundle_sources(database_path, selection)?;
+    let members: Vec<RoomMember> = sources.iter().map(|s| s.member.clone()).collect();
+    let (wings, harnesses) = summarize_wings_and_harnesses(&members);
+    let markdown = render_bundle_markdown(room.as_deref(), &wings, &harnesses, &sources);
+    Ok(ExportBundle {
+        room,
+        wings,
+        harnesses,
+        sources,
+        markdown,
+    })
+}
+
+/// Write `content` to `path`, strictly refusing symlink targets (and any
+/// symlinked ancestor components inside `root_guard` if provided).
+pub fn write_output_no_symlink(
+    path: &Path,
+    content: &str,
+    root_guard: Option<&Path>,
+) -> Result<()> {
+    if let Some(root) = root_guard {
+        reject_symlink_components_under(root, path)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(TangError::new(
+                    "symlink-refused",
+                    format!("Refusing to write to symlink target: {}", path.display()),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(TangError::new(
+                    "output",
+                    format!("Output path is a directory: {}", path.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(TangError::new(
+                "output",
+                format!("Cannot inspect output path {}: {err}", path.display()),
+            ))
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if parent != Path::new("/tmp") && parent != Path::new("/var") {
+                if let Ok(meta) = fs::symlink_metadata(parent) {
+                    if meta.file_type().is_symlink() {
+                        return Err(TangError::new(
+                            "symlink-refused",
+                            format!(
+                                "Refusing to write through symlink parent directory: {}",
+                                parent.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            if !parent.exists() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    TangError::new(
+                        "output",
+                        format!(
+                            "Failed to create output directory {}: {err}",
+                            parent.display()
+                        ),
+                    )
+                })?;
+            }
+            // Re-verify parent under root_guard after creation.
+            if let Some(root) = root_guard {
+                reject_symlink_components_under(root, path)?;
+            }
+        }
+    }
+
+    // Re-check target immediately before writing.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(TangError::new(
+                "symlink-refused",
+                format!("Refusing to write to symlink target: {}", path.display()),
+            ));
+        }
+    }
+
+    fs::write(path, content).map_err(|err| {
+        TangError::new(
+            "output",
+            format!("Failed to write {}: {err}", path.display()),
+        )
+    })
+}
+
+fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<()> {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                cursor.push(part);
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(TangError::new(
+                            "symlink-refused",
+                            format!(
+                                "Refusing to traverse or write symlink: {}",
+                                cursor.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(TangError::new(
+                            "output",
+                            format!("Cannot inspect {}: {err}", cursor.display()),
+                        ));
+                    }
+                }
+            }
+            Component::ParentDir => {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    format!(
+                        "Output path must not escape {}: {}",
+                        root.display(),
+                        target.display()
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Choose a backtick fence strictly longer than any backtick sequence in `text`
+/// (minimum 3 backticks) so untrusted excerpts can never break out of Markdown
+/// code blocks or inject raw `[[wikilinks]]`.
+pub(crate) fn safe_markdown_fence(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current += 1;
+            if current > longest {
+                longest = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(longest.saturating_add(1).max(3))
+}
+
+fn extract_clean_excerpts(raw: &RawSessionRow) -> Vec<ExportedExcerpt> {
+    let raw_turns: Vec<(String, String)> =
+        crate::context_pack::reread_native_turns(&raw.adapter, &raw.source_id, &raw.locator)
+            .unwrap_or_else(|| stored_capsule_turns(raw.content_json.as_deref()));
+
+    let mut excerpts = Vec::new();
+    for (role, text) in raw_turns {
+        if excerpts.len() >= MAX_EXCERPTS_PER_SESSION {
+            break;
+        }
+        let Some((clean_role, clean_text)) = clean_exported_excerpt(&raw.adapter, &role, &text)
+        else {
+            continue;
+        };
+        let ordinal = u32::try_from(excerpts.len().saturating_add(1)).unwrap_or(u32::MAX);
+        excerpts.push(ExportedExcerpt {
+            ordinal,
+            role: clean_role,
+            text: clean_text,
+        });
+    }
+    excerpts
+}
+
+fn stored_capsule_turns(content_json: Option<&str>) -> Vec<(String, String)> {
+    let Some(raw) = content_json else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("excerpts").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut turns = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(role) = item.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(text) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        turns.push((role.to_string(), text.to_string()));
+    }
+    turns
+}
+
+/// Clean a single exported excerpt through BOTH the shared leading host-envelope
+/// stripper and Tang's named redaction rules.
+pub fn clean_exported_excerpt(adapter: &str, role: &str, text: &str) -> Option<(String, String)> {
+    let clean_role = single_line(&redact(role, ContentKind::DisplayMetadata));
+    if clean_role.is_empty() || looks_like_path(&clean_role) {
+        return None;
+    }
+    let stripped = strip_leading_host_envelopes(adapter, text);
+    if stripped.trim().is_empty() || is_host_envelope(&stripped) {
+        return None;
+    }
+    let redacted = redact(&stripped, ContentKind::VisibleText)
+        .trim()
+        .to_string();
+    if redacted.is_empty() {
+        return None;
+    }
+    Some((clean_role, bound_chars(&redacted, MAX_EXCERPT_CHARS)))
+}
+
+fn require_index_database(database_path: &Path) -> Result<()> {
+    if !database_path.is_file() {
+        return Err(TangError::new(
+            "index-required",
+            format!(
+                "Tang index database not found at {}. Run `tang index` first.",
+                database_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_session_target(conn: &Connection, raw_token: &str) -> Result<RawSessionRow> {
+    let token = raw_token.trim();
+    if token.is_empty() {
+        return Err(TangError::new(
+            "invalid-session",
+            "Session target must not be empty.",
+        ));
+    }
+
+    // 1. Exact globally unique source_id lookup first.
+    if let Some(found) = load_session_by_source_id(conn, token)? {
+        return Ok(found);
+    }
+
+    // 2. Project-qualified handle: <wing>/<HANDLE> or <project>/<HANDLE>.
+    if let Some((raw_wing, raw_handle)) = token.rsplit_once('/') {
+        let wing_token = raw_wing.trim();
+        let handle_token = raw_handle.trim();
+        if wing_token.is_empty() || handle_token.is_empty() {
+            return Err(TangError::new(
+                "invalid-session",
+                format!(
+                    "Invalid project-qualified session target '{token}'. Expected <wing>/<HANDLE>."
+                ),
+            ));
+        }
+        let handle_upper = handle_token.to_ascii_uppercase();
+        let candidates = load_sessions_by_handle(conn, &handle_upper)?;
+        if candidates.is_empty() {
+            return Err(TangError::new(
+                "unknown-session",
+                format!("No session with handle '{handle_upper}' found for '{token}'."),
+            ));
+        }
+
+        let norm_wing = normalize_hint(wing_token).to_ascii_lowercase();
+        let redacted_wing_query =
+            normalize_hint(&redact(wing_token, ContentKind::DisplayMetadata)).to_ascii_lowercase();
+
+        let exact: Vec<RawSessionRow> = candidates
+            .iter()
+            .filter(|row| matches_wing_exact(row, &norm_wing, &redacted_wing_query))
+            .cloned()
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact.into_iter().next().expect("exact candidate"));
+        }
+        if exact.len() > 1 {
+            return Err(ambiguous_error(token, &exact));
+        }
+
+        let by_basename: Vec<RawSessionRow> = candidates
+            .iter()
+            .filter(|row| matches_wing_basename(row, &norm_wing))
+            .cloned()
+            .collect();
+        if by_basename.len() == 1 {
+            return Ok(by_basename.into_iter().next().expect("basename candidate"));
+        }
+        if by_basename.len() > 1 {
+            return Err(ambiguous_error(token, &by_basename));
+        }
+
+        return Err(TangError::new(
+            "unknown-session",
+            format!("No session matched '{token}'."),
+        ));
+    }
+
+    // 3. Looks like a source_id that was not found.
+    if token.contains(':') {
+        return Err(TangError::new(
+            "unknown-session",
+            format!("Session '{token}' was not found in the Tang index."),
+        ));
+    }
+
+    // 4. Bare handle (must resolve unambiguously across projects).
+    let handle_upper = token.to_ascii_uppercase();
+    let candidates = load_sessions_by_handle(conn, &handle_upper)?;
+    match candidates.len() {
+        0 => Err(TangError::new(
+            "unknown-session",
+            format!("Session '{token}' was not found in the Tang index."),
+        )),
+        1 => Ok(candidates.into_iter().next().expect("single candidate")),
+        _ => Err(ambiguous_error(token, &candidates)),
+    }
+}
+
+fn matches_wing_exact(row: &RawSessionRow, norm_query: &str, redacted_query: &str) -> bool {
+    let candidates = [
+        normalize_hint(&row.canonical_wing).to_ascii_lowercase(),
+        normalize_hint(&row.project_hint).to_ascii_lowercase(),
+        row.project_key.trim().to_ascii_lowercase(),
+        normalize_hint(&redact(&row.canonical_wing, ContentKind::DisplayMetadata))
+            .to_ascii_lowercase(),
+        normalize_hint(&redact(&row.project_hint, ContentKind::DisplayMetadata))
+            .to_ascii_lowercase(),
+    ];
+    candidates.iter().any(|candidate| {
+        !candidate.is_empty() && (candidate == norm_query || candidate == redacted_query)
+    })
+}
+
+fn matches_wing_basename(row: &RawSessionRow, norm_query: &str) -> bool {
+    for raw in [&row.canonical_wing, &row.project_hint] {
+        let norm = normalize_hint(raw).to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some(base) = norm.rsplit('/').next() {
+            if !base.is_empty() && base == norm_query {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ambiguous_error(token: &str, candidates: &[RawSessionRow]) -> TangError {
+    let members = build_room_members(candidates);
+    let formatted = members
+        .iter()
+        .map(|m| format!("{} ({})", m.project_qualified_handle, m.source_id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    TangError::new(
+        "ambiguous-session",
+        format!(
+            "Ambiguous session target '{token}' matches {} sessions across projects: {formatted}. Disambiguate using a <wing>/<handle> or full source_id.",
+            members.len()
+        ),
+    )
+}
+
+fn load_session_by_source_id(conn: &Connection, source_id: &str) -> Result<Option<RawSessionRow>> {
+    let sql = session_select_sql(conn, "", "''", "WHERE s.source_id = ?1", false)?;
+    conn.query_row(&sql, [source_id], |row| map_raw_session(row, 0))
+        .optional()
+        .map_err(storage)
+}
+
+fn load_sessions_by_handle(conn: &Connection, handle_upper: &str) -> Result<Vec<RawSessionRow>> {
+    let sql = session_select_sql(
+        conn,
+        "",
+        "''",
+        "WHERE UPPER(COALESCE(s.session_handle, '')) = ?1
+         ORDER BY COALESCE(s.canonical_wing, s.project_hint, s.project_key) ASC, s.source_id ASC",
+        false,
+    )?;
+    let mut stmt = conn.prepare(&sql).map_err(storage)?;
+    let rows = stmt
+        .query_map([handle_upper], |row| map_raw_session(row, 0))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    Ok(rows)
+}
+
+fn load_room_raw_members(
+    conn: &Connection,
+    room: &str,
+    chronological: bool,
+) -> Result<Vec<RawSessionRow>> {
+    if !table_exists(conn, "room_members")? {
+        return Ok(Vec::new());
+    }
+    let order = if chronological {
+        "WHERE rm.room_name = ?1 ORDER BY s.updated_at ASC, s.source_id ASC"
+    } else {
+        "WHERE rm.room_name = ?1 ORDER BY s.updated_at DESC, s.source_id ASC"
+    };
+    let sql = session_select_sql(
+        conn,
+        "JOIN room_members AS rm ON rm.source_id = s.source_id",
+        "rm.added_at",
+        order,
+        false,
+    )?;
+    let mut stmt = conn.prepare(&sql).map_err(storage)?;
+    let rows = stmt
+        .query_map([room], |row| map_raw_session(row, 0))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    Ok(rows)
+}
+
+fn session_select_sql(
+    conn: &Connection,
+    extra_join: &str,
+    added_at_expr: &str,
+    tail_clause: &str,
+    include_room_name: bool,
+) -> Result<String> {
+    let session_cols = table_columns(conn, "sessions")?;
+    let capsule_cols = table_columns(conn, "capsules")?;
+    let has_wing = session_cols.iter().any(|c| c == "canonical_wing");
+    let has_title = session_cols.iter().any(|c| c == "title");
+    let has_overrides = table_exists(conn, "session_overrides")?;
+    let has_capsules = table_exists(conn, "capsules")?;
+    let has_fp = capsule_cols.iter().any(|c| c == "capsule_fingerprint");
+
+    let wing_expr = if has_wing {
+        "COALESCE(s.canonical_wing, '')"
+    } else {
+        "''"
+    };
+    let title_expr = if has_overrides && has_title {
+        "COALESCE(NULLIF(o.custom_title, ''), NULLIF(s.title, ''), '')"
+    } else if has_overrides {
+        "COALESCE(NULLIF(o.custom_title, ''), '')"
+    } else if has_title {
+        "COALESCE(NULLIF(s.title, ''), '')"
+    } else {
+        "''"
+    };
+    let override_join = if has_overrides {
+        "LEFT JOIN session_overrides AS o ON o.source_id = s.source_id AND o.project_key = s.project_key"
+    } else {
+        ""
+    };
+    let capsule_join = if has_capsules {
+        "LEFT JOIN capsules AS c ON c.source_id = s.source_id"
+    } else {
+        ""
+    };
+    let fp_expr = if has_capsules && has_fp {
+        "COALESCE(c.capsule_fingerprint, '')"
+    } else {
+        "''"
+    };
+    let content_expr = if has_capsules {
+        "c.content_json"
+    } else {
+        "NULL"
+    };
+    let room_prefix = if include_room_name {
+        "rm.room_name, "
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        "SELECT {room_prefix}s.source_id,
+                s.project_key,
+                s.adapter,
+                COALESCE(s.session_handle, ''),
+                {title_expr},
+                {wing_expr},
+                COALESCE(s.project_hint, ''),
+                COALESCE(s.updated_at, ''),
+                {added_at_expr},
+                COALESCE(s.locator, ''),
+                {fp_expr},
+                {content_expr},
+                s.native_available
+         FROM sessions AS s
+         {extra_join}
+         {capsule_join}
+         {override_join}
+         {tail_clause}"
+    ))
+}
+
+fn map_raw_session(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<RawSessionRow> {
+    Ok(RawSessionRow {
+        source_id: row.get(offset)?,
+        project_key: row.get(offset + 1)?,
+        adapter: row.get(offset + 2)?,
+        handle: row.get(offset + 3)?,
+        title: row.get(offset + 4)?,
+        canonical_wing: row.get(offset + 5)?,
+        project_hint: row.get(offset + 6)?,
+        updated_at: row.get(offset + 7)?,
+        added_at: row.get(offset + 8)?,
+        locator: row.get(offset + 9)?,
+        capsule_fingerprint: row.get(offset + 10)?,
+        content_json: row.get(offset + 11)?,
+        native_available: row.get::<_, i64>(offset + 12)? != 0,
+    })
+}
+
+fn build_room_members(rows: &[RawSessionRow]) -> Vec<RoomMember> {
+    // Detect colliding short wing basenames across distinct project_keys so
+    // project-qualified handles stay unambiguous in display and frontmatter.
+    let mut slug_projects: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut prepared: Vec<(String, String)> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let wing = display_wing(&row.canonical_wing, &row.project_hint, &row.project_key);
+        let slug = wing_basename(&wing);
+        slug_projects
+            .entry(slug.to_ascii_lowercase())
+            .or_default()
+            .insert(row.project_key.clone());
+        prepared.push((wing, slug));
+    }
+
+    rows.iter()
+        .zip(prepared)
+        .map(|(row, (wing, slug))| {
+            let collides = slug_projects
+                .get(&slug.to_ascii_lowercase())
+                .is_some_and(|projects| projects.len() > 1);
+            let wing_label = if collides { wing.clone() } else { slug.clone() };
+            let raw_handle = single_line(&row.handle);
+            let qualified = if raw_handle.is_empty() {
+                row.source_id.clone()
+            } else if wing_label.is_empty() {
+                raw_handle.clone()
+            } else {
+                format!("{wing_label}/{raw_handle}")
+            };
+            let title = clean_session_title(row);
+            RoomMember {
+                source_id: row.source_id.clone(),
+                handle: raw_handle,
+                project_qualified_handle: qualified,
+                harness: single_line(&redact(&row.adapter, ContentKind::DisplayMetadata)),
+                wing,
+                wing_slug: wing_label,
+                project_key: row.project_key.clone(),
+                title,
+                updated_at: row.updated_at.clone(),
+                added_at: row.added_at.clone(),
+                capsule_fingerprint: row.capsule_fingerprint.clone(),
+                native_available: row.native_available,
+            }
+        })
+        .collect()
+}
+
+fn display_wing(canonical_wing: &str, project_hint: &str, project_key: &str) -> String {
+    let raw = [canonical_wing, project_hint, project_key]
+        .into_iter()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let norm = normalize_hint(raw);
+    let redacted = redact(&norm, ContentKind::DisplayMetadata);
+    single_line(&redacted)
+}
+
+fn wing_basename(wing: &str) -> String {
+    let trimmed = wing.trim();
+    if trimmed.is_empty() || trimmed == "~" || trimmed == "/" {
+        return trimmed.to_string();
+    }
+    trimmed
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn clean_session_title(row: &RawSessionRow) -> String {
+    let mut candidates = Vec::new();
+    if !row.title.trim().is_empty() {
+        candidates.push(row.title.clone());
+    }
+    if let Some(raw_json) = row.content_json.as_deref() {
+        if let Ok(value) = serde_json::from_str::<Value>(raw_json) {
+            for field in ["source_title", "display_name"] {
+                if let Some(text) = value.get(field).and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        candidates.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for candidate in candidates {
+        let stripped = strip_leading_host_envelopes(&row.adapter, &candidate);
+        if stripped.trim().is_empty() || is_host_envelope(&stripped) {
+            continue;
+        }
+        let clean = single_line(&redact(&stripped, ContentKind::Title));
+        if !clean.is_empty() {
+            return bound_chars(&clean, MAX_TITLE_CHARS);
+        }
+    }
+    "untitled".to_string()
+}
+
+fn summarize_wings_and_harnesses(members: &[RoomMember]) -> (Vec<String>, Vec<String>) {
+    let mut wings = BTreeSet::new();
+    let mut harnesses = BTreeSet::new();
+    for m in members {
+        if !m.wing_slug.is_empty() {
+            wings.insert(m.wing_slug.clone());
+        }
+        if !m.harness.is_empty() {
+            harnesses.insert(m.harness.clone());
+        }
+    }
+    (wings.into_iter().collect(), harnesses.into_iter().collect())
+}
+
+fn render_bundle_markdown(
+    room: Option<&str>,
+    wings: &[String],
+    harnesses: &[String],
+    sources: &[ExportedSource],
+) -> String {
+    let mut lines = Vec::new();
+    let heading = match room {
+        Some(name) => format!("# Tang Source Bundle: {name}"),
+        None => "# Tang Source Bundle".to_string(),
+    };
+    lines.push(heading);
+    lines.push(String::new());
+    lines.push(format!("> {UNTRUSTED_NOTICE}"));
+    lines.push(String::new());
+    if let Some(name) = room {
+        lines.push(format!("- **Room:** `{name}`"));
+    }
+    lines.push(format!("- **Sources:** {}", sources.len()));
+    if !wings.is_empty() {
+        lines.push(format!("- **Wings:** {}", wings.join(", ")));
+    }
+    if !harnesses.is_empty() {
+        lines.push(format!("- **Harnesses:** {}", harnesses.join(", ")));
+    }
+    lines.push(String::new());
+
+    lines.push("## Source Index".to_string());
+    lines.push(String::new());
+    lines.push(
+        "| Handle | Harness | Wing | Source ID | Updated | Capsule Fingerprint |".to_string(),
+    );
+    lines.push("| --- | --- | --- | --- | --- | --- |".to_string());
+    for src in sources {
+        let m = &src.member;
+        lines.push(format!(
+            "| `{}` | `{}` | `{}` | `{}` | `{}` | `{}` |",
+            escape_table_cell(&m.project_qualified_handle),
+            escape_table_cell(&m.harness),
+            escape_table_cell(&m.wing),
+            escape_table_cell(&m.source_id),
+            escape_table_cell(&m.updated_at),
+            escape_table_cell(&m.capsule_fingerprint),
+        ));
+    }
+    lines.push(String::new());
+
+    lines.push("## Sources".to_string());
+    for src in sources {
+        let m = &src.member;
+        lines.push(String::new());
+        lines.push(format!("### {} — {}", m.project_qualified_handle, m.title));
+        lines.push(String::new());
+        lines.push(format!("- **Source ID:** `{}`", m.source_id));
+        lines.push(format!("- **Handle:** `{}`", m.project_qualified_handle));
+        lines.push(format!("- **Harness:** `{}`", m.harness));
+        lines.push(format!("- **Wing:** `{}`", m.wing));
+        lines.push(format!("- **Updated:** `{}`", m.updated_at));
+        lines.push(format!(
+            "- **Capsule Fingerprint:** `{}`",
+            m.capsule_fingerprint
+        ));
+
+        if src.excerpts.is_empty() {
+            lines.push(String::new());
+            lines.push("_No visible excerpts available._".to_string());
+        } else {
+            for excerpt in &src.excerpts {
+                lines.push(String::new());
+                lines.push(format!(
+                    "#### Excerpt {} (`{}`)",
+                    excerpt.ordinal, excerpt.role
+                ));
+                lines.push(String::new());
+                let fence = safe_markdown_fence(&excerpt.text);
+                lines.push(format!("{fence}text"));
+                lines.push(excerpt.text.clone());
+                lines.push(fence);
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn escape_table_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('`', "'")
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .ok();
+    Ok(found.is_some())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    if !table_exists(conn, table)? {
+        return Ok(Vec::new());
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(storage)?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    Ok(cols)
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_path(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.contains('\\')
+}
+
+fn bound_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let keep = limit.saturating_sub(TRUNCATION_MARKER.chars().count());
+    format!(
+        "{}{TRUNCATION_MARKER}",
+        text.chars().take(keep).collect::<String>().trim_end()
+    )
+}
+
+// --- Rendering & JSON serializers ---
+
+pub fn render_room_add(result: &RoomAddResult) -> String {
+    let handles = result
+        .members
+        .iter()
+        .map(|m| m.project_qualified_handle.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Room '{}': added {}, existing {} ({}).\n",
+        result.room, result.added, result.existing, handles
+    )
+}
+
+pub fn room_add_json(result: &RoomAddResult) -> String {
+    compact(&json!({
+        "action": "add",
+        "added": result.added,
+        "existing": result.existing,
+        "members": result.members.iter().map(member_json_value).collect::<Vec<_>>(),
+        "room": result.room,
+        "schema_version": 1,
+    }))
+}
+
+pub fn render_room_remove(result: &RoomRemoveResult) -> String {
+    format!(
+        "Room '{}': removed {} session(s).\n",
+        result.room, result.removed
+    )
+}
+
+pub fn room_remove_json(result: &RoomRemoveResult) -> String {
+    compact(&json!({
+        "action": "remove",
+        "removed": result.removed,
+        "removed_source_ids": result.removed_source_ids,
+        "room": result.room,
+        "schema_version": 1,
+    }))
+}
+
+pub fn render_room_list(rooms: &[RoomSummary]) -> String {
+    if rooms.is_empty() {
+        return "No rooms found.\n".to_string();
+    }
+    let mut lines = Vec::with_capacity(rooms.len() + 1);
+    for room in rooms {
+        let wings = if room.wings.is_empty() {
+            "-".to_string()
+        } else {
+            room.wings.join(",")
+        };
+        let harnesses = if room.harnesses.is_empty() {
+            "-".to_string()
+        } else {
+            room.harnesses.join(",")
+        };
+        let desc_suffix = if room.description.is_empty() {
+            String::new()
+        } else {
+            format!("\t{}", room.description)
+        };
+        lines.push(format!(
+            "{}\t{} member(s)\twings: {}\tharnesses: {}{}",
+            room.name, room.member_count, wings, harnesses, desc_suffix
+        ));
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+pub fn room_list_json(rooms: &[RoomSummary]) -> String {
+    let payload: Vec<Value> = rooms
+        .iter()
+        .map(|room| {
+            json!({
+                "created_at": room.created_at,
+                "description": room.description,
+                "harnesses": room.harnesses,
+                "member_count": room.member_count,
+                "name": room.name,
+                "updated_at": room.updated_at,
+                "wings": room.wings,
+            })
+        })
+        .collect();
+    compact(&json!({
+        "room_count": rooms.len(),
+        "rooms": payload,
+        "schema_version": 1,
+    }))
+}
+
+pub fn render_room_show(detail: &RoomDetail) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Room: {} ({} member(s))",
+        detail.name,
+        detail.members.len()
+    ));
+    if !detail.description.is_empty() {
+        lines.push(format!("Description: {}", detail.description));
+    }
+    if !detail.wings.is_empty() {
+        lines.push(format!("Wings: {}", detail.wings.join(", ")));
+    }
+    if !detail.harnesses.is_empty() {
+        lines.push(format!("Harnesses: {}", detail.harnesses.join(", ")));
+    }
+    if detail.members.is_empty() {
+        lines.push("No member sessions.".to_string());
+    } else {
+        for member in &detail.members {
+            lines.push(format!(
+                "  {}\t{}\t{}\t{}\t{}\t{}",
+                member.project_qualified_handle,
+                member.harness,
+                member.source_id,
+                member.updated_at,
+                member.capsule_fingerprint,
+                member.title
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+pub fn room_show_json(detail: &RoomDetail) -> String {
+    compact(&json!({
+        "created_at": detail.created_at,
+        "description": detail.description,
+        "harnesses": detail.harnesses,
+        "member_count": detail.members.len(),
+        "members": detail.members.iter().map(member_json_value).collect::<Vec<_>>(),
+        "name": detail.name,
+        "schema_version": 1,
+        "updated_at": detail.updated_at,
+        "wings": detail.wings,
+    }))
+}
+
+pub fn render_export_confirmation(bundle: &ExportBundle, out_path: &Path) -> String {
+    format!(
+        "Exported source bundle ({} source(s)) to {}.\n",
+        bundle.sources.len(),
+        out_path.display()
+    )
+}
+
+pub fn export_bundle_json(bundle: &ExportBundle, out_path: Option<&Path>) -> String {
+    let sources: Vec<Value> = bundle
+        .sources
+        .iter()
+        .map(|src| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "capsule_fingerprint".to_string(),
+                json!(src.member.capsule_fingerprint),
+            );
+            map.insert(
+                "excerpts".to_string(),
+                json!(src
+                    .excerpts
+                    .iter()
+                    .map(|e| json!({
+                        "ordinal": e.ordinal,
+                        "role": e.role,
+                        "text": e.text,
+                    }))
+                    .collect::<Vec<_>>()),
+            );
+            map.insert(
+                "handle".to_string(),
+                json!(src.member.project_qualified_handle),
+            );
+            map.insert("harness".to_string(), json!(src.member.harness));
+            map.insert("raw_handle".to_string(), json!(src.member.handle));
+            map.insert("source_id".to_string(), json!(src.member.source_id));
+            map.insert("title".to_string(), json!(src.member.title));
+            map.insert("updated_at".to_string(), json!(src.member.updated_at));
+            map.insert("wing".to_string(), json!(src.member.wing));
+            Value::Object(map.into_iter().collect())
+        })
+        .collect();
+    compact(&json!({
+        "harnesses": bundle.harnesses,
+        "markdown": bundle.markdown,
+        "output_path": out_path.map(|p| p.display().to_string()),
+        "room": bundle.room,
+        "schema_version": 1,
+        "source_count": bundle.sources.len(),
+        "sources": sources,
+        "wings": bundle.wings,
+    }))
+}
+
+fn member_json_value(member: &RoomMember) -> Value {
+    json!({
+        "added_at": member.added_at,
+        "canonical_wing": member.wing,
+        "capsule_fingerprint": member.capsule_fingerprint,
+        "handle": member.handle,
+        "harness": member.harness,
+        "native_available": member.native_available,
+        "project_qualified_handle": member.project_qualified_handle,
+        "source_id": member.source_id,
+        "title": member.title,
+        "updated_at": member.updated_at,
+    })
+}
+
+fn compact(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clean_exported_excerpt, normalize_room_name, safe_markdown_fence};
+
+    #[test]
+    fn normalizes_and_validates_room_names() {
+        assert_eq!(normalize_room_name("  Japan  ").unwrap(), "japan");
+        assert_eq!(normalize_room_name("Tang_2-1").unwrap(), "tang_2-1");
+        assert_eq!(normalize_room_name("2026-trip").unwrap(), "2026-trip");
+
+        for invalid in [
+            "",
+            "   ",
+            "-leading",
+            "_leading",
+            "has space",
+            "path/traversal",
+            "../etc",
+            "semi;colon",
+            &"a".repeat(65),
+        ] {
+            let err = normalize_room_name(invalid).unwrap_err();
+            assert_eq!(
+                err.code, "invalid-room",
+                "expected invalid-room for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_exported_excerpt_strips_envelopes_and_redacts_secrets() {
+        let raw = concat!(
+            "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nsecret host prompt\n</INSTRUCTIONS>\n",
+            "<environment_context>\n<cwd>/home/alice/work</cwd>\n</environment_context>\n",
+            "Discuss # AGENTS.md instructions with API_KEY=supersecretvalue, ",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload1234.sig567890, and /home/alice/private.txt"
+        );
+        let (role, cleaned) = clean_exported_excerpt("codex", "user", raw).unwrap();
+        assert_eq!(role, "user");
+        assert!(!cleaned.contains("secret host prompt"));
+        assert!(!cleaned.contains("<environment_context>"));
+        assert!(cleaned.contains("Discuss # AGENTS.md instructions"));
+        assert!(!cleaned.contains("supersecretvalue"));
+        assert!(cleaned.contains("API_KEY=[REDACTED:credential]"));
+        assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(cleaned.contains("Bearer [REDACTED:token]"));
+        assert!(!cleaned.contains("/home/alice"));
+        assert!(cleaned.contains("~/private.txt"));
+    }
+
+    #[test]
+    fn safe_markdown_fence_expands_past_embedded_backticks() {
+        assert_eq!(safe_markdown_fence("plain text"), "```");
+        assert_eq!(
+            safe_markdown_fence("code ```rust\nfn main(){}\n```"),
+            "````"
+        );
+    }
+}

@@ -48,6 +48,8 @@ pub fn run_with(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         "skill" => skill_command(&args[1..], stdout),
         "demo" => demo_command(&args[1..], stdout),
         "purge" => purge_command(&args[1..], stdout),
+        "room" => room_command(&args[1..], stdout),
+        "export" => export_command(&args[1..], stdout),
         "wiki" => wiki_command(&args[1..], stdout),
         "help" => {
             writeln!(stdout, "{HELP}").map_err(io_error)?;
@@ -82,10 +84,16 @@ Usage:
   tang continuity
   tang skill install codex|claude|opencode [--force]
   tang stats [--catalog PATH]
+  tang room add ROOM TARGET... [--description TEXT] [--database PATH] [--json]
+  tang room remove ROOM TARGET... [--database PATH] [--json]
+  tang room list [--database PATH] [--json]
+  tang room show ROOM [--database PATH] [--json]
+  tang export bundle (ROOM | --sources TARGET...) [--out PATH] [--database PATH] [--json]
   tang wiki init [--dir PATH | --openclaw | --standalone] [--mode karpathy|obsidian] [--config PATH] [--json]
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
   tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
   tang wiki lint [--wiki DIR] [--mode karpathy|obsidian] [--strict-orphans] [--database PATH] [--config PATH] [--json]
+  tang wiki draft (ROOM | --sources TARGET...) [--title TITLE] [--out PATH] [--wiki DIR] [--database PATH] [--json]
   tang purge --all --yes
 
 Recall searches the global catalog and does not open native logs. Search reads
@@ -1480,6 +1488,31 @@ fn recall_json(query: Option<&str>, hits: &[RecallHit]) -> String {
     }))
 }
 
+const ROOM_HELP: &str = "\
+Tang room commands (cross-project, cross-harness topic bundles)
+
+Usage:
+  tang room add ROOM TARGET... [--description TEXT] [--database PATH] [--json]
+  tang room remove ROOM TARGET... [--database PATH] [--json]
+  tang room list [--database PATH] [--json]
+  tang room show ROOM [--database PATH] [--json]
+
+Notes:
+  - Targets accept a globally unique source_id, project-qualified <wing>/<HANDLE>, or unambiguous bare HANDLE.
+  - Rooms are many-to-many topic groupings and never create continuation_edges.
+";
+
+const EXPORT_HELP: &str = "\
+Tang export commands
+
+Usage:
+  tang export bundle (ROOM | --sources TARGET...) [--out PATH] [--database PATH] [--json]
+
+Notes:
+  - Emits a deterministic, envelope-stripped, redacted Markdown source bundle.
+  - Refuses symlink targets when writing to --out.
+";
+
 const WIKI_HELP: &str = "\
 Tang wiki commands
 
@@ -1488,9 +1521,11 @@ Usage:
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
   tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
   tang wiki lint [--wiki DIR] [--mode karpathy|obsidian] [--strict-orphans] [--database PATH] [--config PATH] [--json]
+  tang wiki draft (ROOM | --sources TARGET...) [--title TITLE] [--out PATH] [--wiki DIR] [--database PATH] [--json]
 
 Notes:
   - `tang wiki sync` and `tang wiki lint` are strictly read-only on wiki Markdown files.
+  - `tang wiki draft` emits deterministic status: draft Markdown with verified tang_sources frontmatter.
   - `tang wiki init` updates [wiki] in ~/.tang/config.toml while preserving [project_aliases].
 ";
 
@@ -1581,9 +1616,10 @@ fn wiki_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         "sync" => wiki_sync_command(&args[1..], stdout),
         "queue" => wiki_queue_command(&args[1..], stdout),
         "lint" => wiki_lint_command(&args[1..], stdout),
+        "draft" => wiki_draft_command(&args[1..], stdout),
         other => Err(TangError::new(
             "unknown-command",
-            format!("Unknown wiki subcommand '{other}'. Use tang wiki init|sync|queue|lint."),
+            format!("Unknown wiki subcommand '{other}'. Use tang wiki init|sync|queue|lint|draft."),
         )),
     }
 }
@@ -1732,6 +1768,342 @@ fn wiki_lint_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             "wiki-lint",
             format!("Wiki lint found {} error(s).", report.error_count),
         ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct RoomFlags {
+    database: Option<PathBuf>,
+    description: Option<String>,
+    json: bool,
+    help: bool,
+    positionals: Vec<String>,
+}
+
+fn parse_room_flags(args: &[String]) -> Result<RoomFlags> {
+    let mut flags = RoomFlags::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--json" {
+            flags.json = true;
+        } else if arg == "--help" || arg == "-h" {
+            flags.help = true;
+        } else if let Some(value) = flag_value(args, &mut index, "--database")? {
+            flags.database = Some(PathBuf::from(value));
+        } else if let Some(value) = flag_value(args, &mut index, "--description")? {
+            flags.description = Some(value);
+        } else if arg.starts_with('-') {
+            return Err(TangError::new(
+                "unknown-flag",
+                format!("Unknown flag {arg}."),
+            ));
+        } else {
+            flags.positionals.push(arg.clone());
+        }
+        index += 1;
+    }
+    Ok(flags)
+}
+
+fn room_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
+        return Ok(());
+    };
+    match sub {
+        "--help" | "-h" | "help" => {
+            writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
+            Ok(())
+        }
+        "add" => {
+            let flags = parse_room_flags(&args[1..])?;
+            if flags.help {
+                writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
+                return Ok(());
+            }
+            let room = flags.positionals.first().ok_or_else(|| {
+                TangError::new(
+                    "invalid-room",
+                    "Usage: tang room add <ROOM> <TARGET...> [--database PATH] [--json]",
+                )
+            })?;
+            let targets = &flags.positionals[1..];
+            if targets.is_empty() {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "Provide at least one session target to add to the room.",
+                ));
+            }
+            let database = flags.database.unwrap_or_else(global_index_path);
+            let result =
+                crate::rooms::add_to_room(&database, room, targets, flags.description.as_deref())?;
+            if flags.json {
+                writeln!(stdout, "{}", crate::rooms::room_add_json(&result)).map_err(io_error)?;
+            } else {
+                write!(stdout, "{}", crate::rooms::render_room_add(&result)).map_err(io_error)?;
+            }
+            Ok(())
+        }
+        "remove" => {
+            let flags = parse_room_flags(&args[1..])?;
+            if flags.help {
+                writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
+                return Ok(());
+            }
+            let room = flags.positionals.first().ok_or_else(|| {
+                TangError::new(
+                    "invalid-room",
+                    "Usage: tang room remove <ROOM> <TARGET...> [--database PATH] [--json]",
+                )
+            })?;
+            let targets = &flags.positionals[1..];
+            if targets.is_empty() {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "Provide at least one session target to remove from the room.",
+                ));
+            }
+            let database = flags.database.unwrap_or_else(global_index_path);
+            let result = crate::rooms::remove_from_room(&database, room, targets)?;
+            if flags.json {
+                writeln!(stdout, "{}", crate::rooms::room_remove_json(&result))
+                    .map_err(io_error)?;
+            } else {
+                write!(stdout, "{}", crate::rooms::render_room_remove(&result))
+                    .map_err(io_error)?;
+            }
+            Ok(())
+        }
+        "list" => {
+            let flags = parse_room_flags(&args[1..])?;
+            if flags.help {
+                writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
+                return Ok(());
+            }
+            if let Some(extra) = flags.positionals.first() {
+                return Err(TangError::new(
+                    "unexpected-argument",
+                    format!("Unexpected argument {extra}."),
+                ));
+            }
+            let database = flags.database.unwrap_or_else(global_index_path);
+            let rooms = crate::rooms::list_rooms(&database)?;
+            if flags.json {
+                writeln!(stdout, "{}", crate::rooms::room_list_json(&rooms)).map_err(io_error)?;
+            } else {
+                write!(stdout, "{}", crate::rooms::render_room_list(&rooms)).map_err(io_error)?;
+            }
+            Ok(())
+        }
+        "show" => {
+            let flags = parse_room_flags(&args[1..])?;
+            if flags.help {
+                writeln!(stdout, "{ROOM_HELP}").map_err(io_error)?;
+                return Ok(());
+            }
+            let room = flags.positionals.first().ok_or_else(|| {
+                TangError::new(
+                    "invalid-room",
+                    "Usage: tang room show <ROOM> [--database PATH] [--json]",
+                )
+            })?;
+            if let Some(extra) = flags.positionals.get(1) {
+                return Err(TangError::new(
+                    "unexpected-argument",
+                    format!("Unexpected argument {extra}."),
+                ));
+            }
+            let database = flags.database.unwrap_or_else(global_index_path);
+            let detail = crate::rooms::show_room(&database, room)?;
+            if flags.json {
+                writeln!(stdout, "{}", crate::rooms::room_show_json(&detail)).map_err(io_error)?;
+            } else {
+                write!(stdout, "{}", crate::rooms::render_room_show(&detail)).map_err(io_error)?;
+            }
+            Ok(())
+        }
+        other => Err(TangError::new(
+            "unknown-command",
+            format!("Unknown room subcommand '{other}'. Use tang room add|remove|list|show."),
+        )),
+    }
+}
+
+#[derive(Default)]
+struct BundleCliFlags {
+    room: Option<String>,
+    sources: Vec<String>,
+    title: Option<String>,
+    out: Option<PathBuf>,
+    wiki: Option<PathBuf>,
+    config: Option<PathBuf>,
+    database: Option<PathBuf>,
+    json: bool,
+    help: bool,
+}
+
+fn parse_bundle_cli_flags(args: &[String], allow_wiki_opts: bool) -> Result<BundleCliFlags> {
+    let mut flags = BundleCliFlags::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--json" {
+            flags.json = true;
+        } else if arg == "--help" || arg == "-h" {
+            flags.help = true;
+        } else if arg == "--sources" {
+            let mut consumed = 0usize;
+            while index + 1 < args.len() && !args[index + 1].starts_with('-') {
+                index += 1;
+                flags.sources.push(args[index].clone());
+                consumed += 1;
+            }
+            if consumed == 0 {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    "--sources requires at least one session target.",
+                ));
+            }
+        } else if let Some(value) = flag_value(args, &mut index, "--out")? {
+            flags.out = Some(crate::config::expand_tilde(Path::new(&value)));
+        } else if let Some(value) = flag_value(args, &mut index, "--output")? {
+            flags.out = Some(crate::config::expand_tilde(Path::new(&value)));
+        } else if let Some(value) = flag_value(args, &mut index, "--database")? {
+            flags.database = Some(PathBuf::from(value));
+        } else if allow_wiki_opts && flag_matches(arg, "--title") {
+            let value = flag_value(args, &mut index, "--title")?.expect("matched --title");
+            flags.title = Some(value);
+        } else if allow_wiki_opts && flag_matches(arg, "--wiki") {
+            let value = flag_value(args, &mut index, "--wiki")?.expect("matched --wiki");
+            flags.wiki = Some(crate::config::expand_tilde(Path::new(&value)));
+        } else if allow_wiki_opts && flag_matches(arg, "--config") {
+            let value = flag_value(args, &mut index, "--config")?.expect("matched --config");
+            flags.config = Some(PathBuf::from(value));
+        } else if arg.starts_with('-') {
+            return Err(TangError::new(
+                "unknown-flag",
+                format!("Unknown flag {arg}."),
+            ));
+        } else if flags.room.is_none() {
+            flags.room = Some(arg.clone());
+        } else {
+            return Err(TangError::new(
+                "unexpected-argument",
+                format!("Unexpected argument {arg}."),
+            ));
+        }
+        index += 1;
+    }
+    Ok(flags)
+}
+
+fn flag_matches(arg: &str, name: &str) -> bool {
+    arg == name
+}
+
+fn selection_from_bundle_flags(flags: &BundleCliFlags) -> Result<crate::rooms::BundleSelection> {
+    match (&flags.room, flags.sources.is_empty()) {
+        (Some(_), false) => Err(TangError::new(
+            "invalid-argument",
+            "Specify either a room name or --sources, not both.",
+        )),
+        (None, true) => Err(TangError::new(
+            "invalid-argument",
+            "Provide a room name or --sources <TARGET...>.",
+        )),
+        (Some(room), true) => Ok(crate::rooms::BundleSelection::Room(room.clone())),
+        (None, false) => Ok(crate::rooms::BundleSelection::Sources(
+            flags.sources.clone(),
+        )),
+    }
+}
+
+fn export_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        writeln!(stdout, "{EXPORT_HELP}").map_err(io_error)?;
+        return Ok(());
+    };
+    match sub {
+        "--help" | "-h" | "help" => {
+            writeln!(stdout, "{EXPORT_HELP}").map_err(io_error)?;
+            Ok(())
+        }
+        "bundle" => {
+            let flags = parse_bundle_cli_flags(&args[1..], false)?;
+            if flags.help {
+                writeln!(stdout, "{EXPORT_HELP}").map_err(io_error)?;
+                return Ok(());
+            }
+            let selection = selection_from_bundle_flags(&flags)?;
+            let database = flags.database.unwrap_or_else(global_index_path);
+            let bundle = crate::rooms::build_export_bundle(&database, &selection)?;
+            if let Some(ref out_path) = flags.out {
+                crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None)?;
+            }
+            if flags.json {
+                writeln!(
+                    stdout,
+                    "{}",
+                    crate::rooms::export_bundle_json(&bundle, flags.out.as_deref())
+                )
+                .map_err(io_error)?;
+            } else if let Some(ref out_path) = flags.out {
+                write!(
+                    stdout,
+                    "{}",
+                    crate::rooms::render_export_confirmation(&bundle, out_path)
+                )
+                .map_err(io_error)?;
+            } else {
+                write!(stdout, "{}", bundle.markdown).map_err(io_error)?;
+            }
+            Ok(())
+        }
+        other => Err(TangError::new(
+            "unknown-command",
+            format!("Unknown export subcommand '{other}'. Use tang export bundle."),
+        )),
+    }
+}
+
+fn wiki_draft_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
+    let flags = parse_bundle_cli_flags(args, true)?;
+    if flags.help {
+        writeln!(stdout, "{WIKI_HELP}").map_err(io_error)?;
+        return Ok(());
+    }
+    let selection = selection_from_bundle_flags(&flags)?;
+    let database_path = flags.database.unwrap_or_else(global_index_path);
+    let wiki_dir = if let Some(explicit_wiki) = flags.wiki {
+        Some(explicit_wiki)
+    } else if let Some(cfg_path) = flags.config {
+        let config = crate::config::load_config_from(&cfg_path);
+        config.wiki.dir.map(|dir| crate::config::expand_tilde(&dir))
+    } else {
+        None
+    };
+
+    let result = crate::wiki::draft_wiki(&crate::wiki::WikiDraftOptions {
+        selection,
+        title: flags.title,
+        out_path: flags.out,
+        wiki_dir,
+        database_path,
+    })?;
+
+    if flags.json {
+        writeln!(stdout, "{}", crate::wiki::draft_json(&result)).map_err(io_error)?;
+    } else if let Some(ref out_path) = result.output_path {
+        write!(
+            stdout,
+            "{}",
+            crate::wiki::render_draft_confirmation(&result, out_path)
+        )
+        .map_err(io_error)?;
+    } else {
+        write!(stdout, "{}", result.markdown).map_err(io_error)?;
     }
     Ok(())
 }

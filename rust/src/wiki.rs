@@ -27,7 +27,7 @@ Entry point for compiled knowledge pages linked back to Tang sessions.
 - [[log]] — Chronological wiki activity log
 
 ## Pages
-<!-- Add links to compiled pages here as [[page-name]] or [[folder/page-name]] -->
+<!-- Add links to compiled pages here as `[[page-name]]` or `[[folder/page-name]]` -->
 "#;
 
 const STANDALONE_LOG_MD: &str = r#"# Wiki Log
@@ -2400,6 +2400,346 @@ pub fn lint_json(report: &WikiLintReport) -> String {
         "symlinks_skipped": report.symlinks_skipped,
         "warning_count": report.warning_count,
         "wiki_dir": report.wiki_dir.display().to_string(),
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct WikiDraftOptions {
+    pub selection: crate::rooms::BundleSelection,
+    pub title: Option<String>,
+    pub out_path: Option<PathBuf>,
+    pub wiki_dir: Option<PathBuf>,
+    pub database_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WikiDraftResult {
+    pub title: String,
+    pub status: String,
+    pub room: Option<String>,
+    pub output_path: Option<PathBuf>,
+    pub sources: Vec<crate::rooms::ExportedSource>,
+    pub markdown: String,
+}
+
+/// 100% deterministic, zero-LLM Karpathy/Obsidian wiki draft scaffold generator.
+/// Emits `status: draft` Markdown with verified `tang_sources` frontmatter,
+/// structured empty claim-citation slots, and envelope-stripped redacted excerpts.
+pub fn draft_wiki(options: &WikiDraftOptions) -> Result<WikiDraftResult> {
+    let (room, sources) =
+        crate::rooms::load_bundle_sources(&options.database_path, &options.selection)?;
+
+    for src in &sources {
+        if !src.member.native_available {
+            return Err(TangError::new(
+                "unavailable-source",
+                format!(
+                    "Session '{}' is marked unavailable (native_available = 0) and cannot be drafted into verified tang_sources.",
+                    src.member.source_id
+                ),
+            ));
+        }
+    }
+
+    let title = if let Some(raw_title) = options.title.as_deref() {
+        let cleaned = draft_single_line(&crate::redact::redact(
+            raw_title,
+            crate::redact::ContentKind::Title,
+        ));
+        if cleaned.is_empty() {
+            return Err(TangError::new(
+                "invalid-argument",
+                "--title must not be empty.",
+            ));
+        }
+        cleaned
+    } else if let Some(room_name) = room.as_deref() {
+        format!("Room: {room_name}")
+    } else if sources.len() == 1 {
+        sources[0].member.title.clone()
+    } else {
+        "Tang Source Draft".to_string()
+    };
+
+    let markdown = render_wiki_draft_markdown(&title, room.as_deref(), &sources);
+
+    let (output_path, root_guard): (Option<PathBuf>, Option<PathBuf>) =
+        match (options.out_path.as_ref(), options.wiki_dir.as_ref()) {
+            (Some(out), Some(wiki_dir)) if out.is_relative() => {
+                if !wiki_dir.is_dir() {
+                    return Err(TangError::new(
+                        "wiki-not-found",
+                        format!("Wiki directory does not exist: {}", wiki_dir.display()),
+                    ));
+                }
+                (Some(wiki_dir.join(out)), Some(wiki_dir.clone()))
+            }
+            (Some(out), _) => (Some(out.clone()), None),
+            (None, Some(wiki_dir)) => {
+                if !wiki_dir.is_dir() {
+                    return Err(TangError::new(
+                        "wiki-not-found",
+                        format!("Wiki directory does not exist: {}", wiki_dir.display()),
+                    ));
+                }
+                let slug = draft_filename_slug(room.as_deref(), options.title.as_deref(), &title);
+                (
+                    Some(wiki_dir.join(format!("{slug}.md"))),
+                    Some(wiki_dir.clone()),
+                )
+            }
+            (None, None) => (None, None),
+        };
+
+    if let Some(ref target) = output_path {
+        crate::rooms::write_output_no_symlink(target, &markdown, root_guard.as_deref())?;
+    }
+
+    Ok(WikiDraftResult {
+        title,
+        status: "draft".to_string(),
+        room,
+        output_path,
+        sources,
+        markdown,
+    })
+}
+
+fn render_wiki_draft_markdown(
+    title: &str,
+    room: Option<&str>,
+    sources: &[crate::rooms::ExportedSource],
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("---".to_string());
+    lines.push(format!("title: {}", yaml_double_quoted(title)));
+    lines.push("status: draft".to_string());
+    if let Some(room_name) = room {
+        lines.push(format!("room: {}", yaml_double_quoted(room_name)));
+    }
+    lines.push("tang_sources:".to_string());
+    for src in sources {
+        let m = &src.member;
+        lines.push(format!(
+            "  - source_id: {}",
+            yaml_double_quoted(&m.source_id)
+        ));
+        lines.push(format!(
+            "    handle: {}",
+            yaml_double_quoted(&m.project_qualified_handle)
+        ));
+        lines.push(format!(
+            "    compiled_fingerprint: {}",
+            yaml_double_quoted(&m.capsule_fingerprint)
+        ));
+        lines.push("    status: draft".to_string());
+    }
+    lines.push("---".to_string());
+    lines.push(String::new());
+
+    lines.push(format!("# {}", escape_inline_wikilinks(title)));
+    lines.push(String::new());
+    lines.push(
+        "> **Draft Scaffold** — Generated deterministically by Tang (`status: draft`). Replace the claim-citation slots below with verified synthesis, link this page from `index.md`, and change `status: draft` to `status: compiled` when ready."
+            .to_string(),
+    );
+    lines.push(String::new());
+
+    lines.push("## Key Decisions".to_string());
+    lines.push(String::new());
+    for src in sources {
+        let m = &src.member;
+        lines.push(format!(
+            "- _[Decision / verified claim]_ — (cite: `{}` / `{}`)",
+            escape_inline_code(&m.project_qualified_handle),
+            escape_inline_code(&m.source_id)
+        ));
+    }
+    lines.push(String::new());
+
+    lines.push("## Open Questions / Disagreements".to_string());
+    lines.push(String::new());
+    let cite_handles = sources
+        .iter()
+        .map(|s| {
+            format!(
+                "`{}`",
+                escape_inline_code(&s.member.project_qualified_handle)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push(format!(
+        "- _[Open question or conflicting detail]_ — (cite: {cite_handles})"
+    ));
+    lines.push(String::new());
+
+    lines.push("## Source Excerpts".to_string());
+    for src in sources {
+        let m = &src.member;
+        lines.push(String::new());
+        lines.push(format!(
+            "### {} — {}",
+            escape_inline_wikilinks(&m.project_qualified_handle),
+            escape_inline_wikilinks(&m.title)
+        ));
+        lines.push(String::new());
+        lines.push(format!(
+            "- **Source ID:** `{}`",
+            escape_inline_code(&m.source_id)
+        ));
+        lines.push(format!(
+            "- **Handle:** `{}`",
+            escape_inline_code(&m.project_qualified_handle)
+        ));
+        lines.push(format!(
+            "- **Harness:** `{}`",
+            escape_inline_code(&m.harness)
+        ));
+        lines.push(format!("- **Wing:** `{}`", escape_inline_code(&m.wing)));
+        lines.push(format!(
+            "- **Updated:** `{}`",
+            escape_inline_code(&m.updated_at)
+        ));
+        lines.push(format!(
+            "- **Capsule Fingerprint:** `{}`",
+            escape_inline_code(&m.capsule_fingerprint)
+        ));
+
+        if src.excerpts.is_empty() {
+            lines.push(String::new());
+            lines.push("_No visible excerpts available._".to_string());
+        } else {
+            for excerpt in &src.excerpts {
+                lines.push(String::new());
+                lines.push(format!(
+                    "#### Excerpt {} (`{}`)",
+                    excerpt.ordinal,
+                    escape_inline_code(&excerpt.role)
+                ));
+                lines.push(String::new());
+                let fence = crate::rooms::safe_markdown_fence(&excerpt.text);
+                lines.push(format!("{fence}text"));
+                lines.push(excerpt.text.clone());
+                lines.push(fence);
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn yaml_double_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn escape_inline_wikilinks(text: &str) -> String {
+    text.replace("[[", "[\\[")
+}
+
+fn escape_inline_code(text: &str) -> String {
+    text.replace('`', "'").replace("[[", "[\\[")
+}
+
+fn draft_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn draft_filename_slug(room: Option<&str>, explicit_title: Option<&str>, title: &str) -> String {
+    if let Some(raw_title) = explicit_title {
+        let slug = slugify_ascii(raw_title);
+        if !slug.is_empty() {
+            return if slug.ends_with("-draft") {
+                slug
+            } else {
+                format!("{slug}-draft")
+            };
+        }
+    }
+    if let Some(room_name) = room {
+        return format!("{room_name}-draft");
+    }
+    let slug = slugify_ascii(title);
+    if slug.is_empty() {
+        "tang-draft".to_string()
+    } else if slug.ends_with("-draft") {
+        slug
+    } else {
+        format!("{slug}-draft")
+    }
+}
+
+fn slugify_ascii(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 56 {
+            break;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+pub fn render_draft_confirmation(result: &WikiDraftResult, path: &Path) -> String {
+    format!(
+        "Wrote wiki draft '{}' ({} source(s), status: {}) to {}.\n",
+        result.title,
+        result.sources.len(),
+        result.status,
+        path.display()
+    )
+}
+
+pub fn draft_json(result: &WikiDraftResult) -> String {
+    let sources: Vec<Value> = result
+        .sources
+        .iter()
+        .map(|src| {
+            json!({
+                "capsule_fingerprint": src.member.capsule_fingerprint,
+                "excerpt_count": src.excerpts.len(),
+                "handle": src.member.project_qualified_handle,
+                "harness": src.member.harness,
+                "raw_handle": src.member.handle,
+                "source_id": src.member.source_id,
+                "status": "draft",
+                "title": src.member.title,
+                "updated_at": src.member.updated_at,
+                "wing": src.member.wing,
+            })
+        })
+        .collect();
+    compact(&json!({
+        "markdown": result.markdown,
+        "output_path": result.output_path.as_ref().map(|p| p.display().to_string()),
+        "room": result.room,
+        "schema_version": 1,
+        "source_count": result.sources.len(),
+        "sources": sources,
+        "status": result.status,
+        "title": result.title,
     }))
 }
 

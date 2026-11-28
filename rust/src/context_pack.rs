@@ -327,8 +327,12 @@ fn load_source(db: &Connection, project_key: &str, row: &SessionRow) -> Result<L
         harness,
         title,
         updated_at: row.updated_at.clone(),
-        excerpts: reread_native(row)
-            .unwrap_or_else(|| content.as_ref().map(excerpts_from).unwrap_or_default()),
+        excerpts: reread_native(row).unwrap_or_else(|| {
+            content
+                .as_ref()
+                .map(|value| excerpts_from(&row.adapter, value))
+                .unwrap_or_default()
+        }),
         metadata_truncated: title_truncated || harness_truncated,
     })
 }
@@ -345,36 +349,52 @@ fn capsule_content(db: &Connection, project_key: &str, source_id: &str) -> Resul
     Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
 }
 
-fn reread_native(row: &SessionRow) -> Option<Vec<ContextExcerpt>> {
-    let path = Path::new(row.locator.trim());
-    if row.locator.trim().is_empty() || is_symlink(path) {
+pub(crate) fn reread_native_turns(
+    adapter: &str,
+    source_id: &str,
+    locator: &str,
+) -> Option<Vec<(String, String)>> {
+    let path = Path::new(locator.trim());
+    if locator.trim().is_empty() || is_symlink(path) {
         return None;
     }
     let turns = if path.is_file() {
-        if row.adapter == "openclaw" {
-            openclaw_turns(path, &row.source_id)
-        } else if row.adapter == "opencode" && is_sqlite_path(path) {
-            opencode_db_turns(path, &row.source_id)
+        if adapter == "openclaw" {
+            openclaw_turns(path, source_id)
+        } else if adapter == "opencode" && is_sqlite_path(path) {
+            opencode_db_turns(path, source_id)
         } else {
             let bytes = fs::read(path).ok()?;
-            visible_turns(&row.adapter, &row.source_id, path, &bytes)
+            visible_turns(adapter, source_id, path, &bytes)
         }
-    } else if path.is_dir() && row.adapter == "grok" {
+    } else if path.is_dir() && adapter == "grok" {
         let updates = path.join("updates.jsonl");
         if is_symlink(&updates) || !updates.is_file() {
             return None;
         }
         let bytes = fs::read(&updates).ok()?;
-        visible_turns("grok", &row.source_id, &updates, &bytes)
+        visible_turns("grok", source_id, &updates, &bytes)
     } else {
         return None;
     };
+    if turns.is_empty() {
+        None
+    } else {
+        Some(turns)
+    }
+}
+
+fn reread_native(row: &SessionRow) -> Option<Vec<ContextExcerpt>> {
+    let turns = reread_native_turns(&row.adapter, &row.source_id, &row.locator)?;
     let mut excerpts = Vec::new();
     for (role, text) in turns {
-        if crate::index_store::is_host_envelope(&text) {
+        let cleaned = crate::envelope::strip_leading_host_envelopes(&row.adapter, &text);
+        if cleaned.trim().is_empty() || crate::envelope::is_host_envelope(&cleaned) {
             continue;
         }
-        let text = redact(&text, ContentKind::VisibleText).trim().to_string();
+        let text = redact(&cleaned, ContentKind::VisibleText)
+            .trim()
+            .to_string();
         if text.is_empty() {
             continue;
         }
@@ -762,7 +782,7 @@ fn urlsafe_b64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn excerpts_from(content: &Value) -> Vec<ContextExcerpt> {
+fn excerpts_from(adapter: &str, content: &Value) -> Vec<ContextExcerpt> {
     let Some(items) = content.get("excerpts").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -778,7 +798,13 @@ fn excerpts_from(content: &Value) -> Vec<ContextExcerpt> {
         if role.is_empty() || looks_like_path(&role) {
             continue;
         }
-        let text = redact(text, ContentKind::VisibleText).trim().to_string();
+        let cleaned = crate::envelope::strip_leading_host_envelopes(adapter, text);
+        if cleaned.trim().is_empty() || crate::envelope::is_host_envelope(&cleaned) {
+            continue;
+        }
+        let text = redact(&cleaned, ContentKind::VisibleText)
+            .trim()
+            .to_string();
         if text.is_empty() {
             continue;
         }
