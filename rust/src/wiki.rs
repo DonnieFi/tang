@@ -1479,6 +1479,7 @@ pub fn sync_wiki(wiki_dir: &Path, database_path: &Path) -> Result<WikiSyncReport
         let mut stmt = tx
             .prepare("SELECT source_id, wiki_path FROM wiki_refs")
             .map_err(storage)?;
+        #[allow(clippy::let_and_return)]
         let rows = stmt
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
