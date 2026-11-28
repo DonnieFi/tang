@@ -3,18 +3,34 @@
 use crate::config::{load_config, TangConfig};
 pub use crate::envelope::{is_host_envelope, strip_leading_host_envelopes};
 use crate::error::{storage, Result, TangError};
-use crate::project::resolve_canonical_wing;
+use crate::project::{normalize_hint, resolve_canonical_wing};
 use crate::redact::{redact, ContentKind};
 use crate::timeutil::rfc3339_now;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 const GLOBAL_INDEX_SCOPE: &str = "global";
+const INDEX_SCHEMA_VERSION: i64 = 10;
+const CAPSULES_FTS_V2_COLUMNS: [&str; 6] = [
+    "source_id",
+    "project_key",
+    "title",
+    "labels",
+    "project",
+    "search_text",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapsulesFtsSchema {
+    Missing,
+    Legacy,
+    MultiColumn,
+}
 
 /// Deterministic SHA-256 fingerprint of cleaned capsule bytes (shared
 /// invalidation key for wiki staleness and embedding updates).
@@ -272,6 +288,7 @@ pub fn write_sessions(
             &indexed_at,
         )?;
         replace_directory_tag(&tx, &session.source_id, &place.directory_tag)?;
+        sync_session_fts(&tx, &session.source_id)?;
         checkpoint.remember(&session.source_id, &session.fingerprint, true);
         indexed += 1;
     }
@@ -494,18 +511,13 @@ pub fn open_project_database(path: &Path) -> Result<Connection> {
             );",
         )
         .map_err(storage)?;
-    ensure_capsules_fts(&connection)?;
     ensure_session_overrides(&connection)?;
     ensure_session_tags(&connection)?;
+    ensure_session_labels(&connection)?;
+    ensure_tang21_tables(&connection)?;
     ensure_hygiene_schema(&connection)?;
-    let current: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(storage)?;
-    if current < 9 {
-        connection
-            .pragma_update(None, "user_version", 9)
-            .map_err(storage)?;
-    }
+    ensure_capsules_fts(&connection)?;
+    bump_user_version(&connection, INDEX_SCHEMA_VERSION)?;
     Ok(connection)
 }
 
@@ -604,12 +616,6 @@ fn upsert(
             ],
         )
         .map_err(storage)?;
-    sync_search(
-        connection,
-        &effective_project_key,
-        &record.source_id,
-        &record.search_text,
-    )?;
     Ok(())
 }
 
@@ -691,6 +697,17 @@ fn delete_missing(
                     [&source_id],
                 )
                 .map_err(storage)?;
+            for aux in [
+                "session_labels",
+                "room_members",
+                "wiki_refs",
+                "capsule_embeddings",
+            ] {
+                if table_exists(connection, aux)? {
+                    let sql = format!("DELETE FROM {aux} WHERE source_id = ?1");
+                    connection.execute(&sql, [&source_id]).map_err(storage)?;
+                }
+            }
             connection
                 .execute("DELETE FROM sessions WHERE source_id = ?1", [&source_id])
                 .map_err(storage)?;
@@ -700,30 +717,393 @@ fn delete_missing(
     Ok(deleted)
 }
 
-pub(crate) fn ensure_capsules_fts(connection: &Connection) -> Result<()> {
-    connection
-        .execute_batch(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS capsules_fts USING fts5(
-                source_id UNINDEXED,
-                project_key UNINDEXED,
-                search_text,
-                tokenize = 'porter unicode61'
-            );",
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    let found: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE name = ?1",
+            [name],
+            |row| row.get(0),
         )
-        .map_err(storage)
+        .optional()
+        .map_err(storage)?;
+    Ok(found.is_some())
 }
 
-/// Create the project FTS index if needed and rebuild it from capsule rows.
+fn bump_user_version(connection: &Connection, target: i64) -> Result<()> {
+    let current: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(storage)?;
+    if current < target {
+        connection
+            .pragma_update(None, "user_version", target)
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn capsules_fts_schema(connection: &Connection) -> Result<CapsulesFtsSchema> {
+    if !table_exists(connection, "capsules_fts")? {
+        return Ok(CapsulesFtsSchema::Missing);
+    }
+    let cols = table_columns(connection, "capsules_fts")?;
+    if cols.len() == CAPSULES_FTS_V2_COLUMNS.len()
+        && cols
+            .iter()
+            .zip(CAPSULES_FTS_V2_COLUMNS.iter())
+            .all(|(actual, expected)| actual == expected)
+    {
+        Ok(CapsulesFtsSchema::MultiColumn)
+    } else {
+        Ok(CapsulesFtsSchema::Legacy)
+    }
+}
+
+fn create_capsules_fts_table(connection: &Connection, table_name: &str) -> Result<()> {
+    let sql = format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS {table_name} USING fts5(
+            source_id UNINDEXED,
+            project_key UNINDEXED,
+            title,
+            labels,
+            project,
+            search_text,
+            tokenize = 'porter unicode61'
+        );"
+    );
+    connection.execute_batch(&sql).map_err(storage)
+}
+
+fn with_savepoint<F>(connection: &Connection, name: &str, body: F) -> Result<()>
+where
+    F: FnOnce(&Connection) -> Result<()>,
+{
+    connection
+        .execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(storage)?;
+    match body(connection) {
+        Ok(()) => {
+            connection
+                .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(storage)?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = connection.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(error)
+        }
+    }
+}
+
+/// Ensure `capsules_fts` exists with the multi-column v2 schema.
+/// If a legacy 3-column `capsules_fts` table is detected, performs an idempotent
+/// transactional shadow rebuild (`capsules_fts_v2` -> backfill -> drop -> rename)
+/// and bumps `user_version` to 10.
+pub(crate) fn ensure_capsules_fts(connection: &Connection) -> Result<()> {
+    match capsules_fts_schema(connection)? {
+        CapsulesFtsSchema::MultiColumn => Ok(()),
+        CapsulesFtsSchema::Missing => create_capsules_fts_table(connection, "capsules_fts"),
+        CapsulesFtsSchema::Legacy => {
+            with_savepoint(connection, "capsules_fts_shadow_rebuild", |conn| {
+                conn.execute_batch("DROP TABLE IF EXISTS capsules_fts_v2;")
+                    .map_err(storage)?;
+                create_capsules_fts_table(conn, "capsules_fts_v2")?;
+                backfill_fts_table(conn, "capsules_fts_v2")?;
+                conn.execute_batch(
+                    "DROP TABLE capsules_fts;
+                     ALTER TABLE capsules_fts_v2 RENAME TO capsules_fts;",
+                )
+                .map_err(storage)?;
+                Ok(())
+            })?;
+            bump_user_version(connection, INDEX_SCHEMA_VERSION)?;
+            Ok(())
+        }
+    }
+}
+
+/// Create or upgrade the project FTS index and rebuild it from capsule/session rows.
 pub fn ensure_project_search(db: &Connection) -> Result<()> {
     ensure_capsules_fts(db)?;
-    db.execute("DELETE FROM capsules_fts", [])
+    with_savepoint(db, "ensure_project_search_rebuild", |conn| {
+        conn.execute("DELETE FROM capsules_fts", [])
+            .map_err(storage)?;
+        backfill_fts_table(conn, "capsules_fts")
+    })
+}
+
+fn is_path_like_tag(tag: &str) -> bool {
+    tag.contains('/') || tag.contains('\\')
+}
+
+fn assemble_fts_facets(
+    canonical_wing: Option<&str>,
+    project_hint: Option<&str>,
+    tags: &[String],
+    labels: &[String],
+    rooms: &[String],
+) -> (String, String) {
+    let mut label_terms: BTreeSet<String> = BTreeSet::new();
+    let mut project_terms: Vec<String> = Vec::new();
+    let mut seen_project: HashSet<String> = HashSet::new();
+
+    let mut push_project = |value: &str| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = normalize_hint(trimmed).to_ascii_lowercase();
+        if seen_project.insert(key) {
+            project_terms.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(wing) = canonical_wing {
+        push_project(wing);
+    }
+    if let Some(hint) = project_hint {
+        push_project(hint);
+    }
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_path_like_tag(trimmed) {
+            push_project(trimmed);
+        } else {
+            label_terms.insert(trimmed.to_string());
+        }
+    }
+    for label in labels {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            label_terms.insert(trimmed.to_string());
+        }
+    }
+    for room in rooms {
+        let trimmed = room.trim();
+        if !trimmed.is_empty() {
+            label_terms.insert(trimmed.to_string());
+        }
+    }
+
+    let labels_text = label_terms.into_iter().collect::<Vec<_>>().join(" ");
+    let project_text = project_terms.join(" ");
+    (labels_text, project_text)
+}
+
+fn load_grouped_column(
+    connection: &Connection,
+    table: &str,
+    value_col: &str,
+) -> Result<std::collections::HashMap<String, Vec<String>>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    if !table_exists(connection, table)? {
+        return Ok(map);
+    }
+    let sql = format!("SELECT source_id, {value_col} FROM {table} ORDER BY source_id, {value_col}");
+    let mut stmt = connection.prepare(&sql).map_err(storage)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(storage)?;
-    db.execute(
-        "INSERT INTO capsules_fts(source_id, project_key, search_text)
-         SELECT source_id, project_key, search_text FROM capsules",
-        [],
-    )
-    .map_err(storage)?;
+    for row in rows {
+        let (source_id, value) = row.map_err(storage)?;
+        map.entry(source_id).or_default().push(value);
+    }
+    Ok(map)
+}
+
+fn load_single_column_values(
+    connection: &Connection,
+    table: &str,
+    value_col: &str,
+    source_id: &str,
+) -> Result<Vec<String>> {
+    if !table_exists(connection, table)? {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {value_col} FROM {table} WHERE source_id = ?1 ORDER BY {value_col}");
+    let mut stmt = connection.prepare(&sql).map_err(storage)?;
+    let rows = stmt
+        .query_map([source_id], |row| row.get::<_, String>(0))
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    Ok(rows)
+}
+
+struct FtsBaseRow {
+    source_id: String,
+    project_key: String,
+    title: String,
+    canonical_wing: Option<String>,
+    project_hint: Option<String>,
+    search_text: String,
+}
+
+fn fts_base_select_sql(connection: &Connection, filter_clause: &str) -> Result<String> {
+    let has_sessions = table_exists(connection, "sessions")?;
+    let session_cols = if has_sessions {
+        table_columns(connection, "sessions")?
+    } else {
+        Vec::new()
+    };
+    let has_title = session_cols.iter().any(|col| col == "title");
+    let has_canonical_wing = session_cols.iter().any(|col| col == "canonical_wing");
+    let has_project_hint = session_cols.iter().any(|col| col == "project_hint");
+    let has_overrides = has_sessions && table_exists(connection, "session_overrides")?;
+
+    let title_expr = if has_overrides && has_title {
+        "COALESCE(NULLIF(o.custom_title, ''), NULLIF(s.title, ''), '')"
+    } else if has_overrides {
+        "COALESCE(NULLIF(o.custom_title, ''), '')"
+    } else if has_title {
+        "COALESCE(NULLIF(s.title, ''), '')"
+    } else {
+        "''"
+    };
+    let wing_expr = if has_canonical_wing {
+        "s.canonical_wing"
+    } else {
+        "NULL"
+    };
+    let hint_expr = if has_project_hint {
+        "s.project_hint"
+    } else {
+        "NULL"
+    };
+    let session_join = if has_sessions {
+        "LEFT JOIN sessions AS s ON s.source_id = c.source_id"
+    } else {
+        ""
+    };
+    let override_join = if has_overrides {
+        "LEFT JOIN session_overrides AS o ON o.source_id = c.source_id AND o.project_key = c.project_key"
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        "SELECT c.source_id, c.project_key, {title_expr}, {wing_expr}, {hint_expr}, COALESCE(c.search_text, '')
+         FROM capsules AS c
+         {session_join}
+         {override_join}
+         {filter_clause}"
+    ))
+}
+
+fn fts_base_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FtsBaseRow> {
+    Ok(FtsBaseRow {
+        source_id: row.get(0)?,
+        project_key: row.get(1)?,
+        title: row.get(2)?,
+        canonical_wing: row.get(3)?,
+        project_hint: row.get(4)?,
+        search_text: row.get(5)?,
+    })
+}
+
+fn backfill_fts_table(connection: &Connection, target_table: &str) -> Result<()> {
+    if !table_exists(connection, "capsules")? {
+        return Ok(());
+    }
+    let select_sql = fts_base_select_sql(connection, "")?;
+    let mut stmt = connection.prepare(&select_sql).map_err(storage)?;
+    let base_rows = stmt
+        .query_map([], fts_base_from_row)
+        .map_err(storage)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+
+    let tags_by_id = load_grouped_column(connection, "session_tags", "tag")?;
+    let labels_by_id = load_grouped_column(connection, "session_labels", "label")?;
+    let rooms_by_id = load_grouped_column(connection, "room_members", "room_name")?;
+
+    let insert_sql = format!(
+        "INSERT INTO {target_table}(source_id, project_key, title, labels, project, search_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+    );
+    let mut insert_stmt = connection.prepare(&insert_sql).map_err(storage)?;
+    let empty: Vec<String> = Vec::new();
+    for row in base_rows {
+        let tags = tags_by_id.get(&row.source_id).unwrap_or(&empty);
+        let labels = labels_by_id.get(&row.source_id).unwrap_or(&empty);
+        let rooms = rooms_by_id.get(&row.source_id).unwrap_or(&empty);
+        let (labels_text, project_text) = assemble_fts_facets(
+            row.canonical_wing.as_deref(),
+            row.project_hint.as_deref(),
+            tags,
+            labels,
+            rooms,
+        );
+        insert_stmt
+            .execute(rusqlite::params![
+                row.source_id,
+                row.project_key,
+                row.title,
+                labels_text,
+                project_text,
+                row.search_text,
+            ])
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Synchronize a single session's multi-column `capsules_fts` row from
+/// `sessions`, `capsules`, `session_overrides`, `session_tags`,
+/// `session_labels`, and `room_members`.
+///
+/// Call this whenever a session's capsule, custom title, labels, tags,
+/// canonical wing, or Room membership changes.
+pub fn sync_session_fts(connection: &Connection, source_id: &str) -> Result<()> {
+    if !table_exists(connection, "capsules")? {
+        return Ok(());
+    }
+    ensure_capsules_fts(connection)?;
+    connection
+        .execute("DELETE FROM capsules_fts WHERE source_id = ?1", [source_id])
+        .map_err(storage)?;
+
+    let sql = fts_base_select_sql(connection, "WHERE c.source_id = ?1")?;
+    let record = connection
+        .query_row(&sql, [source_id], fts_base_from_row)
+        .optional()
+        .map_err(storage)?;
+    let Some(row) = record else {
+        return Ok(());
+    };
+
+    let tags = load_single_column_values(connection, "session_tags", "tag", source_id)?;
+    let labels = load_single_column_values(connection, "session_labels", "label", source_id)?;
+    let rooms = load_single_column_values(connection, "room_members", "room_name", source_id)?;
+    let (labels_text, project_text) = assemble_fts_facets(
+        row.canonical_wing.as_deref(),
+        row.project_hint.as_deref(),
+        &tags,
+        &labels,
+        &rooms,
+    );
+
+    connection
+        .execute(
+            "INSERT INTO capsules_fts(source_id, project_key, title, labels, project, search_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                row.source_id,
+                row.project_key,
+                row.title,
+                labels_text,
+                project_text,
+                row.search_text,
+            ],
+        )
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -839,7 +1219,7 @@ pub fn refresh_project_aliases(database_path: &Path, config: &TangConfig) -> Res
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
     let mut stmt = tx
-        .prepare("SELECT source_id, project_key, project_hint FROM sessions")
+        .prepare("SELECT source_id, project_key, project_hint, canonical_wing FROM sessions")
         .map_err(storage)?;
     let rows = stmt
         .query_map([], |row| {
@@ -847,6 +1227,7 @@ pub fn refresh_project_aliases(database_path: &Path, config: &TangConfig) -> Res
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })
         .map_err(storage)?
@@ -859,15 +1240,19 @@ pub fn refresh_project_aliases(database_path: &Path, config: &TangConfig) -> Res
     > = std::collections::HashMap::new();
     let mut seen_aliases: HashSet<String> = HashSet::new();
     let mut updated = 0usize;
-    for (source_id, project_key, project_hint) in rows {
+    for (source_id, project_key, project_hint, existing_wing) in rows {
         let wing = wing_cache
             .entry((project_hint.clone(), project_key.clone()))
             .or_insert_with(|| resolve_canonical_wing(&project_hint, &project_key, config));
+        let wing_changed = existing_wing.as_deref() != Some(wing.canonical_wing.as_str());
         tx.execute(
             "UPDATE sessions SET canonical_wing = ?1 WHERE source_id = ?2",
             rusqlite::params![wing.canonical_wing, source_id],
         )
         .map_err(storage)?;
+        if wing_changed {
+            sync_session_fts(&tx, &source_id)?;
+        }
         if seen_aliases.insert(project_hint.clone()) {
             upsert_project_alias(
                 &tx,
@@ -896,9 +1281,72 @@ fn ensure_session_tags(connection: &Connection) -> Result<()> {
         .map_err(storage)
 }
 
+fn ensure_session_labels(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_labels (
+                source_id TEXT NOT NULL,
+                label TEXT NOT NULL CHECK(length(label) > 0),
+                created_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(source_id, label)
+            );
+            CREATE INDEX IF NOT EXISTS session_labels_label
+                ON session_labels(label, source_id);",
+        )
+        .map_err(storage)
+}
+
+/// Establish `~/.tang/index.db` as the single schema owner for Tang 2.1 tables:
+/// `rooms`, `room_members`, `wiki_refs`, and `capsule_embeddings`.
+/// Room names are indexed into `capsules_fts.labels` via `sync_session_fts` so
+/// `tang-8ry.4` avoids a second FTS5 rebuild.
+fn ensure_tang21_tables(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS rooms (
+                name TEXT PRIMARY KEY,
+                description TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS room_members (
+                room_name TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
+                source_id TEXT NOT NULL,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY(room_name, source_id)
+            );
+            CREATE INDEX IF NOT EXISTS room_members_source
+                ON room_members(source_id, room_name);
+            CREATE TABLE IF NOT EXISTS wiki_refs (
+                wiki_path TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                recorded_fingerprint TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'compiled',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(wiki_path, source_id)
+            );
+            CREATE INDEX IF NOT EXISTS wiki_refs_source
+                ON wiki_refs(source_id, wiki_path);
+            CREATE TABLE IF NOT EXISTS capsule_embeddings (
+                source_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                capsule_fingerprint TEXT NOT NULL,
+                vec BLOB NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(source_id, model)
+            );",
+        )
+        .map_err(storage)
+}
+
 fn replace_directory_tag(connection: &Connection, source_id: &str, tag: &str) -> Result<()> {
     connection
-        .execute("DELETE FROM session_tags WHERE source_id = ?1", [source_id])
+        .execute(
+            "DELETE FROM session_tags
+             WHERE source_id = ?1 AND (instr(tag, '/') > 0 OR instr(tag, '\\') > 0)",
+            [source_id],
+        )
         .map_err(storage)?;
     let tag = tag.trim();
     if tag.is_empty() {
@@ -906,7 +1354,7 @@ fn replace_directory_tag(connection: &Connection, source_id: &str, tag: &str) ->
     }
     connection
         .execute(
-            "INSERT INTO session_tags(source_id, tag) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO session_tags(source_id, tag) VALUES (?1, ?2)",
             rusqlite::params![source_id, tag],
         )
         .map_err(storage)?;
@@ -947,25 +1395,6 @@ pub(crate) fn ensure_session_overrides(connection: &Connection) -> Result<()> {
             "CREATE INDEX IF NOT EXISTS session_overrides_project
                 ON session_overrides(project_key, source_id)",
             [],
-        )
-        .map_err(storage)?;
-    Ok(())
-}
-
-fn sync_search(
-    connection: &Connection,
-    project_key: &str,
-    source_id: &str,
-    search_text: &str,
-) -> Result<()> {
-    ensure_capsules_fts(connection)?;
-    connection
-        .execute("DELETE FROM capsules_fts WHERE source_id = ?1", [source_id])
-        .map_err(storage)?;
-    connection
-        .execute(
-            "INSERT INTO capsules_fts(source_id, project_key, search_text) VALUES (?1, ?2, ?3)",
-            rusqlite::params![source_id, project_key, search_text],
         )
         .map_err(storage)?;
     Ok(())

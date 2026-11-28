@@ -1,7 +1,7 @@
 //! User-owned session titles. Native harness logs are never modified.
 
 use crate::error::{storage, Result, TangError};
-use crate::index_store::ensure_session_overrides;
+use crate::index_store::{ensure_session_overrides, sync_session_fts};
 use crate::redact::{redact, ContentKind};
 use crate::timeutil::rfc3339_now;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -42,6 +42,7 @@ pub fn set_title(
         params![title, resolved.source_id, project_key],
     )
     .map_err(storage)?;
+    sync_session_fts(&tx, &resolved.source_id)?;
     tx.commit().map_err(storage)?;
     Ok(resolved.handle)
 }
@@ -72,6 +73,7 @@ pub fn clear_title(db: &mut Connection, project_key: &str, token: &str) -> Resul
             params![resolved.source_id, project_key],
         )
         .map_err(storage)?;
+        sync_session_fts(&tx, &resolved.source_id)?;
     }
     tx.commit().map_err(storage)?;
     Ok(resolved.handle)

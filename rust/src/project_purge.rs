@@ -17,15 +17,21 @@ pub fn purge_project(db: &mut Connection, project_key: &str) -> Result<(i64, i64
     if table_exists(&transaction, "session_overrides")? {
         delete_overrides(&transaction, project_key)?;
     }
-    if table_exists(&transaction, "session_tags")? {
-        transaction
-            .execute(
-                "DELETE FROM session_tags WHERE source_id IN (
+    for aux in [
+        "session_tags",
+        "session_labels",
+        "room_members",
+        "wiki_refs",
+        "capsule_embeddings",
+    ] {
+        if table_exists(&transaction, aux)? {
+            let sql = format!(
+                "DELETE FROM {aux} WHERE source_id IN (
                     SELECT source_id FROM sessions WHERE project_key = ?1
-                 )",
-                [project_key],
-            )
-            .map_err(storage)?;
+                 )"
+            );
+            transaction.execute(&sql, [project_key]).map_err(storage)?;
+        }
     }
     delete_project(&transaction, "capsules", project_key)?;
     delete_project(&transaction, "sessions", project_key)?;
@@ -104,7 +110,16 @@ fn delete_overrides(db: &Connection, project_key: &str) -> Result<()> {
 }
 
 fn table_exists(db: &Connection, table: &str) -> Result<bool> {
-    if !matches!(table, "capsules_fts" | "session_overrides") {
+    if !matches!(
+        table,
+        "capsules_fts"
+            | "session_overrides"
+            | "session_tags"
+            | "session_labels"
+            | "room_members"
+            | "wiki_refs"
+            | "capsule_embeddings"
+    ) {
         return Ok(false);
     }
     let found: Option<String> = db

@@ -67,10 +67,10 @@ Usage:
   tang browse [--directory TEXT] [--harness NAME]
   tang catalog sync [--cwd DIR] [--database PATH] [--catalog PATH] [--json]
   tang recall [QUERY] [--label NAME] [--category NAME] [--harness NAME] [--limit N]
-               [--include-unavailable] [--json] [--catalog PATH]
+               [--sort relevance|recent] [--include-unavailable] [--json] [--catalog PATH]
   tang label add|remove HANDLE LABEL [--catalog PATH]
   tang browse [--harness NAME] [--health STATE] [--since TS] [--until TS] [--cards] [--brief]
-  tang search QUERY [--harness NAME] [--health STATE] [--since TS] [--until TS]
+  tang search QUERY [--harness NAME] [--health STATE] [--since TS] [--until TS] [--sort relevance|recent]
   tang context HANDLE... | tang context all [--for HANDLE]
   tang join|link --from HANDLE --into HANDLE | --current --current-native-id ID
   tang title HANDLE TITLE | tang title HANDLE --clear
@@ -813,6 +813,7 @@ fn discovery_query(flags: &Flags) -> crate::discovery::DiscoveryQuery<'_> {
         directory: flags.directory.as_deref(),
         include_unavailable: flags.include_unavailable || flags.exclude_current,
         limit: flags.limit.unwrap_or(20),
+        sort: flags.sort.as_deref(),
     }
 }
 
@@ -943,6 +944,7 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             "Provide a query or a label, category, or harness filter.",
         ));
     }
+    let sort = crate::discovery::SortMode::parse_opt(flags.sort.as_deref())?;
     let query = flags.query.clone().unwrap_or_default();
     let limit = flags.limit.unwrap_or(20);
     if flags.label.is_none() && flags.category.is_none() {
@@ -954,7 +956,7 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             ));
         }
         let index = open_project_readonly(&database)?;
-        let hits = crate::discovery::recall_index(&index, query.as_str(), limit)?;
+        let hits = crate::discovery::recall_index_sorted(&index, query.as_str(), limit, sort)?;
         if flags.json {
             let results: Vec<Value> = hits
                 .iter()
@@ -1011,6 +1013,7 @@ fn recall_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             harness: flags.harness.as_deref(),
             limit,
             include_unavailable: flags.include_unavailable,
+            sort: flags.sort.as_deref(),
         },
     )?;
     if flags.json {
@@ -1043,6 +1046,7 @@ struct Flags {
     json: bool,
     harness: Option<String>,
     limit: Option<i64>,
+    sort: Option<String>,
     include_unavailable: bool,
     label: Option<String>,
     directory: Option<String>,
@@ -1096,6 +1100,7 @@ fn parse_flags_mode(args: &[String], allow_positional: bool, allow_many: bool) -
         json: false,
         harness: None,
         limit: None,
+        sort: None,
         include_unavailable: false,
         label: None,
         directory: None,
@@ -1211,6 +1216,9 @@ fn parse_flags_mode(args: &[String], allow_positional: bool, allow_many: bool) -
             flags.directory = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--category")? {
             flags.category = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--sort")? {
+            let _ = crate::discovery::SortMode::parse(&value)?;
+            flags.sort = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--limit")? {
             let parsed: i64 = value.parse().map_err(|_| {
                 TangError::new("invalid-limit", "Recall limit must be between 1 and 100.")

@@ -43,6 +43,7 @@ pub struct RecallQuery<'a> {
     pub harness: Option<&'a str>,
     pub limit: i64,
     pub include_unavailable: bool,
+    pub sort: Option<&'a str>,
 }
 
 pub fn default_catalog_path() -> PathBuf {
@@ -238,6 +239,7 @@ pub fn recall(catalog: &Connection, query: &RecallQuery<'_>) -> Result<Vec<Recal
             "Recall limit must be between 1 and 100.",
         ));
     }
+    let sort = crate::discovery::SortMode::parse_opt(query.sort)?;
     let text = query.text.map(str::trim).filter(|value| !value.is_empty());
     let label = match query.label {
         Some(value) => Some(normalize_label(value)?),
@@ -294,12 +296,20 @@ pub fn recall(catalog: &Connection, query: &RecallQuery<'_>) -> Result<Vec<Recal
     };
     let sql = if let Some(text) = text {
         params.insert(0, Bound::Text(crate::discovery::normalize_fts_query(text)));
+        let order_by = match sort {
+            crate::discovery::SortMode::Relevance => {
+                "bm25(catalog_fts) ASC, s.updated_at DESC, s.source_id ASC"
+            }
+            crate::discovery::SortMode::Recent => {
+                "s.updated_at DESC, bm25(catalog_fts) ASC, s.source_id ASC"
+            }
+        };
         format!(
             "SELECT {columns}, snippet(catalog_fts, 2, '[', ']', ' … ', 18) AS snippet
              FROM catalog_fts
              JOIN catalog_sessions AS s ON s.source_id = catalog_fts.source_id
              WHERE catalog_fts MATCH ? AND {where_sql}
-             ORDER BY rank, s.updated_at DESC, s.source_id
+             ORDER BY {order_by}
              LIMIT ?"
         )
     } else {
@@ -307,7 +317,7 @@ pub fn recall(catalog: &Connection, query: &RecallQuery<'_>) -> Result<Vec<Recal
             "SELECT {columns}, NULL AS snippet
              FROM catalog_sessions AS s
              WHERE {where_sql}
-             ORDER BY s.updated_at DESC, s.source_id
+             ORDER BY s.updated_at DESC, s.source_id ASC
              LIMIT ?"
         )
     };

@@ -158,6 +158,7 @@ fn ask(text: &str) -> RecallQuery<'_> {
         harness: None,
         limit: 20,
         include_unavailable: false,
+        sort: None,
     }
 }
 
@@ -421,6 +422,7 @@ fn labels_filter_recall_and_survive_sync() {
             harness: None,
             limit: 20,
             include_unavailable: false,
+            sort: None,
         },
     )
     .unwrap();
@@ -446,6 +448,7 @@ fn labels_filter_recall_and_survive_sync() {
             harness: None,
             limit: 20,
             include_unavailable: false,
+            sort: None,
         },
     )
     .unwrap();
@@ -597,6 +600,7 @@ fn category_and_harness_filters_are_normalized() {
             harness: None,
             limit: 20,
             include_unavailable: false,
+            sort: None,
         },
     )
     .unwrap();
@@ -611,6 +615,7 @@ fn category_and_harness_filters_are_normalized() {
             harness: Some("Codex"),
             limit: 20,
             include_unavailable: false,
+            sort: None,
         },
     )
     .unwrap();
@@ -625,6 +630,7 @@ fn category_and_harness_filters_are_normalized() {
             harness: None,
             limit: 20,
             include_unavailable: false,
+            sort: None,
         },
     )
     .unwrap_err();

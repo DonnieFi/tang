@@ -94,6 +94,7 @@ fn ask<'a>(
         directory: None,
         include_unavailable,
         limit,
+        sort: None,
     }
 }
 

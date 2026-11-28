@@ -1,7 +1,39 @@
 //! Current-project browse and full-text search.
 
 use crate::error::{storage, Result, TangError};
+use crate::index_store::{capsules_fts_schema, CapsulesFtsSchema};
 use rusqlite::{Connection, OptionalExtension};
+
+/// Weighted BM25 expression for the 6-column `capsules_fts` table:
+/// (source_id=0.0, project_key=0.0, title=5.0, labels=3.0, project=2.0, search_text=1.0).
+pub const CAPSULES_FTS_BM25_EXPR: &str = "bm25(capsules_fts, 0.0, 0.0, 5.0, 3.0, 2.0, 1.0)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    Relevance,
+    Recent,
+}
+
+impl SortMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "relevance" => Ok(Self::Relevance),
+            "recent" => Ok(Self::Recent),
+            _ => Err(TangError::new(
+                "invalid-sort",
+                "Sort mode must be relevance or recent.",
+            )),
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            Some(value) => Self::parse(value),
+            None => Ok(Self::Relevance),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoveryQuery<'a> {
@@ -10,6 +42,7 @@ pub struct DiscoveryQuery<'a> {
     pub directory: Option<&'a str>,
     pub include_unavailable: bool,
     pub limit: i64,
+    pub sort: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +64,7 @@ pub fn browse(
     query: &DiscoveryQuery<'_>,
 ) -> Result<Vec<DiscoveryRow>> {
     validate_limit(query.limit)?;
+    let _ = SortMode::parse_opt(query.sort)?;
     let overrides = table_exists(db, "session_overrides")?;
     let title_sql = title_expr(overrides);
     let join_sql = override_join(overrides);
@@ -66,20 +100,27 @@ pub fn search_project(
     query: &DiscoveryQuery<'_>,
 ) -> Result<Vec<DiscoveryRow>> {
     validate_limit(query.limit)?;
+    let sort = SortMode::parse_opt(query.sort)?;
     let text = query
         .text
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| TangError::new("empty-query", "Search query must not be empty."))?;
-    if !table_exists(db, "capsules_fts")? {
-        crate::index_store::ensure_capsules_fts(db)?;
-        db.execute(
-            "INSERT INTO capsules_fts(source_id, project_key, search_text)
-             SELECT source_id, project_key, search_text FROM capsules",
-            [],
-        )
-        .map_err(storage)?;
-    }
+    let schema = match capsules_fts_schema(db)? {
+        CapsulesFtsSchema::Missing => {
+            crate::index_store::ensure_project_search(db)?;
+            CapsulesFtsSchema::MultiColumn
+        }
+        other => other,
+    };
+    let (snippet_col, score_expr) = match schema {
+        CapsulesFtsSchema::MultiColumn => (5, CAPSULES_FTS_BM25_EXPR),
+        CapsulesFtsSchema::Legacy | CapsulesFtsSchema::Missing => (2, "bm25(capsules_fts)"),
+    };
+    let order_by = match sort {
+        SortMode::Relevance => format!("{score_expr} ASC, s.updated_at DESC, s.source_id ASC"),
+        SortMode::Recent => format!("s.updated_at DESC, {score_expr} ASC, s.source_id ASC"),
+    };
     let overrides = table_exists(db, "session_overrides")?;
     let title_sql = title_expr(overrides);
     let join_sql = override_join(overrides);
@@ -93,7 +134,7 @@ pub fn search_project(
                 s.health,
                 s.updated_at,
                 s.native_available,
-                snippet(capsules_fts, 2, '[', ']', ' … ', 18)
+                snippet(capsules_fts, {snippet_col}, '[', ']', ' … ', 18)
          FROM capsules_fts
          JOIN sessions AS s ON s.source_id = capsules_fts.source_id
          JOIN capsules AS c ON c.source_id = s.source_id
@@ -101,7 +142,7 @@ pub fn search_project(
          WHERE capsules_fts MATCH ?
            AND {scope}
            AND capsules_fts.project_key = s.project_key{filters}
-         ORDER BY rank, s.updated_at DESC, s.source_id
+         ORDER BY {order_by}
          LIMIT ?"
     );
     let fts_query = normalize_fts_query(text);
@@ -280,6 +321,15 @@ pub struct IndexRecall {
 }
 
 pub fn recall_index(db: &Connection, text: &str, limit: i64) -> Result<Vec<IndexRecall>> {
+    recall_index_sorted(db, text, limit, SortMode::Relevance)
+}
+
+pub fn recall_index_sorted(
+    db: &Connection,
+    text: &str,
+    limit: i64,
+    sort: SortMode,
+) -> Result<Vec<IndexRecall>> {
     validate_limit(limit)?;
     let text = text.trim();
     if text.is_empty() {
@@ -288,36 +338,58 @@ pub fn recall_index(db: &Connection, text: &str, limit: i64) -> Result<Vec<Index
             "Provide a query or a label, category, or harness filter.",
         ));
     }
-    let sql = if table_exists(db, "capsules_fts")? {
-        "SELECT COALESCE(s.session_handle, ''),
-                s.adapter,
-                COALESCE(s.title, ''),
-                c.search_text,
-                s.source_id
-         FROM capsules_fts
-         JOIN sessions AS s ON s.source_id = capsules_fts.source_id
-         JOIN capsules AS c ON c.source_id = s.source_id
-         WHERE capsules_fts MATCH ?
-         ORDER BY rank, s.updated_at DESC, s.source_id
-         LIMIT ?"
-    } else {
-        "SELECT COALESCE(s.session_handle, ''),
-                s.adapter,
-                COALESCE(s.title, ''),
-                c.search_text,
-                s.source_id
-         FROM sessions AS s
-         JOIN capsules AS c ON c.source_id = s.source_id
-         WHERE c.search_text LIKE '%' || ?1 || '%'
-         ORDER BY s.updated_at DESC, s.source_id
-         LIMIT ?2"
+    let overrides = table_exists(db, "session_overrides")?;
+    let title_sql = title_expr(overrides);
+    let join_sql = override_join(overrides);
+    let schema = capsules_fts_schema(db)?;
+    let (sql, query_param) = match schema {
+        CapsulesFtsSchema::MultiColumn | CapsulesFtsSchema::Legacy => {
+            let score_expr = match schema {
+                CapsulesFtsSchema::MultiColumn => CAPSULES_FTS_BM25_EXPR,
+                CapsulesFtsSchema::Legacy | CapsulesFtsSchema::Missing => "bm25(capsules_fts)",
+            };
+            let order_by = match sort {
+                SortMode::Relevance => {
+                    format!("{score_expr} ASC, s.updated_at DESC, s.source_id ASC")
+                }
+                SortMode::Recent => {
+                    format!("s.updated_at DESC, {score_expr} ASC, s.source_id ASC")
+                }
+            };
+            let sql = format!(
+                "SELECT COALESCE(s.session_handle, ''),
+                        s.adapter,
+                        {title_sql},
+                        c.search_text,
+                        s.source_id
+                 FROM capsules_fts
+                 JOIN sessions AS s ON s.source_id = capsules_fts.source_id
+                 JOIN capsules AS c ON c.source_id = s.source_id
+                 {join_sql}
+                 WHERE capsules_fts MATCH ?
+                 ORDER BY {order_by}
+                 LIMIT ?"
+            );
+            (sql, normalize_fts_query(text))
+        }
+        CapsulesFtsSchema::Missing => (
+            format!(
+                "SELECT COALESCE(s.session_handle, ''),
+                        s.adapter,
+                        {title_sql},
+                        c.search_text,
+                        s.source_id
+                 FROM sessions AS s
+                 JOIN capsules AS c ON c.source_id = s.source_id
+                 {join_sql}
+                 WHERE c.search_text LIKE '%' || ?1 || '%'
+                 ORDER BY s.updated_at DESC, s.source_id ASC
+                 LIMIT ?2"
+            ),
+            text.to_string(),
+        ),
     };
-    let query_param = if table_exists(db, "capsules_fts")? {
-        normalize_fts_query(text)
-    } else {
-        text.to_string()
-    };
-    let mut statement = db.prepare(sql).map_err(storage)?;
+    let mut statement = db.prepare(&sql).map_err(storage)?;
     let mut rows = statement
         .query(rusqlite::params![query_param, limit])
         .map_err(|error| map_search(storage(error)))?;
@@ -415,9 +487,11 @@ fn normalize_fts_token(token: &str) -> String {
     if matches!(token, "AND" | "OR" | "NOT" | "NEAR") || token.starts_with("NEAR/") {
         return token.to_string();
     }
-    if let Some(rest) = token.strip_prefix("search_text:") {
-        if !rest.is_empty() {
-            return format!("search_text:{}", normalize_fts_token(rest));
+    for column in ["title:", "labels:", "project:", "search_text:"] {
+        if let Some(rest) = token.strip_prefix(column) {
+            if !rest.is_empty() {
+                return format!("{column}{}", normalize_fts_token(rest));
+            }
         }
     }
     let (base, wildcard) = match token.strip_suffix('*') {

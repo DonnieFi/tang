@@ -1,0 +1,1261 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic, sanitized 30-query golden recall benchmark fixture for Tang 2.1 (tang-8ry.2 / tang-8ry.5). Zero private user data.",
+  "frozen_held_out_policy": "The held_out split is frozen to gate tang-8ry.5 (--hybrid embeddings). Do not edit held_out queries, expected_ids, or forbidden_ids to pass downstream benchmarks.",
+  "rooms": [
+    {
+      "name": "collision-core",
+      "description": "Broadphase and spatial physics sessions"
+    },
+    {
+      "name": "render-pipeline",
+      "description": "GPU buffers, shaders, and audio DSP"
+    },
+    {
+      "name": "gateway-hardening",
+      "description": "Edge proxy rate limiting, auth, and TLS"
+    },
+    {
+      "name": "greenhouse-iot",
+      "description": "Embedded sensor firmware and climate control"
+    },
+    {
+      "name": "ledger-reliability",
+      "description": "Billing schema, idempotency, and reconciliation"
+    },
+    {
+      "name": "scandinavia-trip",
+      "description": "Synthetic Nordic travel itinerary notes"
+    },
+    {
+      "name": "knowledge-base",
+      "description": "Local-first Markdown wiki and export tooling"
+    },
+    {
+      "name": "architecture-decisions",
+      "description": "Versioned architectural decision records"
+    }
+  ],
+  "sessions": [
+    {
+      "source_id": "codex:fixture:helios-01",
+      "project_key": "git:sha256:helios-engine",
+      "canonical_wing": "/workspace/helios-engine",
+      "project_hint": "/workspace/helios-engine",
+      "adapter": "codex",
+      "native_id": "helios-01",
+      "handle": "C1",
+      "title": "Broadphase spatial hash collision grid",
+      "custom_title": null,
+      "updated_at": "2026-06-10T09:00:00Z",
+      "health": "complete",
+      "labels": [
+        "physics",
+        "perf"
+      ],
+      "rooms": [
+        "collision-core"
+      ],
+      "search_text": "Refactored crates/helios-physics/src/broadphase.rs to use a flat uniform hash grid with AABB sweep pruning and arena allocation."
+    },
+    {
+      "source_id": "claude:fixture:helios-02",
+      "project_key": "git:sha256:helios-engine",
+      "canonical_wing": "/workspace/helios-engine",
+      "project_hint": "/workspace/helios-engine",
+      "adapter": "claude",
+      "native_id": "helios-02",
+      "handle": "L1",
+      "title": "Zero-copy vertex ring buffer",
+      "custom_title": null,
+      "updated_at": "2026-06-12T14:30:00Z",
+      "health": "complete",
+      "labels": [
+        "vulkan",
+        "gpu"
+      ],
+      "rooms": [
+        "render-pipeline"
+      ],
+      "search_text": "Implemented a persistent zero-copy mapped staging ring with triple-buffered frame fences to stop descriptor pool thrashing."
+    },
+    {
+      "source_id": "grok:fixture:helios-03",
+      "project_key": "git:sha256:helios-engine",
+      "canonical_wing": "/workspace/helios-engine",
+      "project_hint": "/workspace/helios-engine",
+      "adapter": "grok",
+      "native_id": "helios-03",
+      "handle": "G1",
+      "title": "Shader pipeline cache warmups",
+      "custom_title": null,
+      "updated_at": "2026-06-15T11:00:00Z",
+      "health": "complete",
+      "labels": [
+        "vulkan"
+      ],
+      "rooms": [
+        "render-pipeline"
+      ],
+      "search_text": "Enabled SPIR-V validation layers during CI startup and noted zero-copy uploads could be revisited after cache warmup."
+    },
+    {
+      "source_id": "codex:fixture:helios-04",
+      "project_key": "git:sha256:helios-engine",
+      "canonical_wing": "/workspace/helios-engine",
+      "project_hint": "/workspace/helios-engine",
+      "adapter": "codex",
+      "native_id": "helios-04",
+      "handle": "C2",
+      "title": "Decision: physics job scheduler v1 Rayon",
+      "custom_title": null,
+      "updated_at": "2026-05-01T10:00:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "scheduler"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Architecture decision for physics job scheduler: adopt the global Rayon work-stealing threadpool for parallel solver ticks."
+    },
+    {
+      "source_id": "claude:fixture:helios-05",
+      "project_key": "git:sha256:helios-engine",
+      "canonical_wing": "/workspace/helios-engine",
+      "project_hint": "/workspace/helios-engine",
+      "adapter": "claude",
+      "native_id": "helios-05",
+      "handle": "L2",
+      "title": "Decision: physics job scheduler v2 pinned fibers",
+      "custom_title": null,
+      "updated_at": "2026-08-20T16:45:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "scheduler"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Superseded the v1 Rayon physics job scheduler decision: migrate to a core-pinned fiber pool to eliminate 16ms frame-time jitter."
+    },
+    {
+      "source_id": "opencode:fixture:helios-06",
+      "project_key": "git:sha256:helios-engine",
+      "canonical_wing": "/workspace/helios-engine",
+      "project_hint": "/workspace/helios-engine",
+      "adapter": "opencode",
+      "native_id": "helios-06",
+      "handle": "O1",
+      "title": "Audio mixer resampling artifacts",
+      "custom_title": null,
+      "updated_at": "2026-07-04T08:15:00Z",
+      "health": "complete",
+      "labels": [
+        "audio",
+        "dsp"
+      ],
+      "rooms": [
+        "render-pipeline"
+      ],
+      "search_text": "Diagnosed metallic clicks during pitch-shifted Doppler playback; cubic Hermite interpolation removes aliasing at 48kHz."
+    },
+    {
+      "source_id": "codex:fixture:cobalt-01",
+      "project_key": "git:sha256:cobalt-gateway",
+      "canonical_wing": "/workspace/cobalt-gateway",
+      "project_hint": "/workspace/cobalt-gateway",
+      "adapter": "codex",
+      "native_id": "cobalt-01",
+      "handle": "C3",
+      "title": "Token bucket rate-limiter middleware",
+      "custom_title": null,
+      "updated_at": "2026-07-01T12:00:00Z",
+      "health": "complete",
+      "labels": [
+        "security",
+        "edge"
+      ],
+      "rooms": [
+        "gateway-hardening"
+      ],
+      "search_text": "Implemented sliding window rate-limiter in cmd/gateway/middleware/limiter.go with burst cap and x-forwarded-for client extraction."
+    },
+    {
+      "source_id": "cursor:fixture:cobalt-02",
+      "project_key": "git:sha256:cobalt-gateway",
+      "canonical_wing": "/workspace/cobalt-gateway",
+      "project_hint": "/workspace/cobalt-gateway",
+      "adapter": "cursor",
+      "native_id": "cobalt-02",
+      "handle": "R1",
+      "title": "Adaptive credential throttling and IP lockout buckets",
+      "custom_title": null,
+      "updated_at": "2026-07-18T15:20:00Z",
+      "health": "complete",
+      "labels": [
+        "security",
+        "auth"
+      ],
+      "rooms": [
+        "gateway-hardening"
+      ],
+      "search_text": "Added exponential backoff penalties per subnet and per account handle after repeated invalid password attempts at the edge proxy."
+    },
+    {
+      "source_id": "grok:fixture:cobalt-03",
+      "project_key": "git:sha256:cobalt-gateway",
+      "canonical_wing": "/workspace/cobalt-gateway",
+      "project_hint": "/workspace/cobalt-gateway",
+      "adapter": "grok",
+      "native_id": "cobalt-03",
+      "handle": "G2",
+      "title": "Proxy header forwarding audit",
+      "custom_title": null,
+      "updated_at": "2026-07-22T09:10:00Z",
+      "health": "complete",
+      "labels": [
+        "networking"
+      ],
+      "rooms": [
+        "gateway-hardening"
+      ],
+      "search_text": "Stripped untrusted x-forwarded-for hops outside corporate CIDR allowlist and preserved W3C traceparent headers."
+    },
+    {
+      "source_id": "claude:fixture:cobalt-04",
+      "project_key": "git:sha256:cobalt-gateway",
+      "canonical_wing": "/workspace/cobalt-gateway",
+      "project_hint": "/workspace/cobalt-gateway",
+      "adapter": "claude",
+      "native_id": "cobalt-04",
+      "handle": "L3",
+      "title": "Decision: session token signing v1 HS256",
+      "custom_title": null,
+      "updated_at": "2026-04-12T10:00:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "auth"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Decision on session token signing: use symmetric HS256 shared secrets rotated monthly across edge gateway nodes."
+    },
+    {
+      "source_id": "codex:fixture:cobalt-05",
+      "project_key": "git:sha256:cobalt-gateway",
+      "canonical_wing": "/workspace/cobalt-gateway",
+      "project_hint": "/workspace/cobalt-gateway",
+      "adapter": "codex",
+      "native_id": "cobalt-05",
+      "handle": "C4",
+      "title": "Decision: session token signing v2 Ed25519 EdDSA",
+      "custom_title": null,
+      "updated_at": "2026-09-05T13:00:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "auth"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Superseded HS256 session token signing decision: migrate all edge verifiers to asymmetric Ed25519 EdDSA JWKS keysets."
+    },
+    {
+      "source_id": "opencode:fixture:cobalt-06",
+      "project_key": "git:sha256:cobalt-gateway",
+      "canonical_wing": "/workspace/cobalt-gateway",
+      "project_hint": "/workspace/cobalt-gateway",
+      "adapter": "opencode",
+      "native_id": "cobalt-06",
+      "handle": "O2",
+      "title": "Upstream TLS handshake pool exhaustion",
+      "custom_title": null,
+      "updated_at": "2026-08-03T17:40:00Z",
+      "health": "complete",
+      "labels": [
+        "tls",
+        "networking"
+      ],
+      "rooms": [
+        "gateway-hardening"
+      ],
+      "search_text": "Idle keepalive sockets leaked when upstream backends sent GOAWAY frames; bounded idle pool to 128 connections per origin."
+    },
+    {
+      "source_id": "codex:fixture:verbena-01",
+      "project_key": "git:sha256:verbena-farm",
+      "canonical_wing": "/workspace/verbena-farm",
+      "project_hint": "/workspace/verbena-farm",
+      "adapter": "codex",
+      "native_id": "verbena-01",
+      "handle": "C5",
+      "title": "BME280 calibration register read fix",
+      "custom_title": null,
+      "updated_at": "2026-06-25T07:30:00Z",
+      "health": "complete",
+      "labels": [
+        "firmware",
+        "i2c"
+      ],
+      "rooms": [
+        "greenhouse-iot"
+      ],
+      "search_text": "Fixed signed 16-bit trimming parameter overflow in firmware/bme280/driver.c when ambient temperature drops below 5C."
+    },
+    {
+      "source_id": "claude:fixture:verbena-02",
+      "project_key": "git:sha256:verbena-farm",
+      "canonical_wing": "/workspace/verbena-farm",
+      "project_hint": "/workspace/verbena-farm",
+      "adapter": "claude",
+      "native_id": "verbena-02",
+      "handle": "L4",
+      "title": "Nocturnal misting PID loop for condensation control",
+      "custom_title": null,
+      "updated_at": "2026-07-11T19:00:00Z",
+      "health": "complete",
+      "labels": [
+        "climate",
+        "control"
+      ],
+      "rooms": [
+        "greenhouse-iot"
+      ],
+      "search_text": "Tuned proportional-integral nozzle pulses between dusk and dawn so dew-point margin never triggers leaf mold."
+    },
+    {
+      "source_id": "grok:fixture:verbena-03",
+      "project_key": "git:sha256:verbena-farm",
+      "canonical_wing": "/workspace/verbena-farm",
+      "project_hint": "/workspace/verbena-farm",
+      "adapter": "grok",
+      "native_id": "verbena-03",
+      "handle": "G3",
+      "title": "Solar LiFePO4 brownout sleep hysteresis",
+      "custom_title": null,
+      "updated_at": "2026-08-08T10:20:00Z",
+      "health": "complete",
+      "labels": [
+        "power",
+        "firmware"
+      ],
+      "rooms": [
+        "greenhouse-iot"
+      ],
+      "search_text": "Deep-sleep wakeup threshold raised to 3.15V with 120-second debounce so cloudy winter mornings do not trigger boot loops."
+    },
+    {
+      "source_id": "codex:fixture:verbena-04",
+      "project_key": "git:sha256:verbena-farm",
+      "canonical_wing": "/workspace/verbena-farm",
+      "project_hint": "/workspace/verbena-farm",
+      "adapter": "codex",
+      "native_id": "verbena-04",
+      "handle": "C6",
+      "title": "Decision: sensor telemetry transport v1 MQTT over WiFi",
+      "custom_title": null,
+      "updated_at": "2026-04-20T11:00:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "telemetry"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Sensor telemetry transport decision: stream greenhouse packets over WiFi using an MQTT v3.1.1 broker."
+    },
+    {
+      "source_id": "opencode:fixture:verbena-05",
+      "project_key": "git:sha256:verbena-farm",
+      "canonical_wing": "/workspace/verbena-farm",
+      "project_hint": "/workspace/verbena-farm",
+      "adapter": "opencode",
+      "native_id": "verbena-05",
+      "handle": "O3",
+      "title": "Decision: sensor telemetry transport v2 CoAP over Thread",
+      "custom_title": null,
+      "updated_at": "2026-09-12T18:15:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "telemetry"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Superseded WiFi MQTT sensor telemetry transport decision: switch battery nodes to CoAP over Thread mesh for 10x standby life."
+    },
+    {
+      "source_id": "cursor:fixture:verbena-06",
+      "project_key": "git:sha256:verbena-farm",
+      "canonical_wing": "/workspace/verbena-farm",
+      "project_hint": "/workspace/verbena-farm",
+      "adapter": "cursor",
+      "native_id": "verbena-06",
+      "handle": "R2",
+      "title": "Soil moisture capacitive probe drift curve",
+      "custom_title": null,
+      "updated_at": "2026-08-29T14:00:00Z",
+      "health": "complete",
+      "labels": [
+        "sensors"
+      ],
+      "rooms": [
+        "greenhouse-iot"
+      ],
+      "search_text": "Recorded ADC calibration curve across dry peat, field capacity, and saturated loam for capacitive soil probes."
+    },
+    {
+      "source_id": "codex:fixture:atlas-01",
+      "project_key": "git:sha256:atlas-ledger",
+      "canonical_wing": "/workspace/atlas-ledger",
+      "project_hint": "/workspace/atlas-ledger",
+      "adapter": "codex",
+      "native_id": "atlas-01",
+      "handle": "C7",
+      "title": "Idempotent double-entry posting index",
+      "custom_title": null,
+      "updated_at": "2026-07-15T10:45:00Z",
+      "health": "complete",
+      "labels": [
+        "sql",
+        "billing"
+      ],
+      "rooms": [
+        "ledger-reliability"
+      ],
+      "search_text": "Created covering composite index in v2/migrations/004_ledger_idx.sql on (account_id, posted_at, entry_id) to speed statement exports."
+    },
+    {
+      "source_id": "claude:fixture:atlas-02",
+      "project_key": "git:sha256:atlas-ledger",
+      "canonical_wing": "/workspace/atlas-ledger",
+      "project_hint": "/workspace/atlas-ledger",
+      "adapter": "claude",
+      "native_id": "atlas-02",
+      "handle": "L5",
+      "title": "Prevent duplicate invoice settlement charges",
+      "custom_title": null,
+      "updated_at": "2026-08-01T16:00:00Z",
+      "health": "complete",
+      "labels": [
+        "billing",
+        "idempotency"
+      ],
+      "rooms": [
+        "ledger-reliability"
+      ],
+      "search_text": "Enforced unique idempotency keys on settlement webhooks and guarded retries with serializable ledger locks."
+    },
+    {
+      "source_id": "grok:fixture:atlas-03",
+      "project_key": "git:sha256:atlas-ledger",
+      "canonical_wing": "/workspace/atlas-ledger",
+      "project_hint": "/workspace/atlas-ledger",
+      "adapter": "grok",
+      "native_id": "atlas-03",
+      "handle": "G4",
+      "title": "Currency rounding discrepancy in VAT split",
+      "custom_title": null,
+      "updated_at": "2026-08-14T11:30:00Z",
+      "health": "complete",
+      "labels": [
+        "tax",
+        "billing"
+      ],
+      "rooms": [
+        "ledger-reliability"
+      ],
+      "search_text": "Switched from floating-point percentages to banker's rounding in minor integer cents with largest-remainder allocation across line items."
+    },
+    {
+      "source_id": "codex:fixture:atlas-04",
+      "project_key": "git:sha256:atlas-ledger",
+      "canonical_wing": "/workspace/atlas-ledger",
+      "project_hint": "/workspace/atlas-ledger",
+      "adapter": "codex",
+      "native_id": "atlas-04",
+      "handle": "C8",
+      "title": "Decision: async event bus v1 RabbitMQ",
+      "custom_title": null,
+      "updated_at": "2026-05-10T09:00:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "messaging"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Async event bus decision for ledger projections: deploy clustered RabbitMQ with quorum queues."
+    },
+    {
+      "source_id": "claude:fixture:atlas-05",
+      "project_key": "git:sha256:atlas-ledger",
+      "canonical_wing": "/workspace/atlas-ledger",
+      "project_hint": "/workspace/atlas-ledger",
+      "adapter": "claude",
+      "native_id": "atlas-05",
+      "handle": "L6",
+      "title": "Decision: async event bus v2 NATS JetStream",
+      "custom_title": null,
+      "updated_at": "2026-09-18T12:30:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "messaging"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Superseded RabbitMQ async event bus decision: standardize ledger projections on NATS JetStream streams with replayable consumers."
+    },
+    {
+      "source_id": "openclaw:fixture:atlas-06",
+      "project_key": "git:sha256:atlas-ledger",
+      "canonical_wing": "/workspace/atlas-ledger",
+      "project_hint": "/workspace/atlas-ledger",
+      "adapter": "openclaw",
+      "native_id": "atlas-06",
+      "handle": "W1",
+      "title": "Nightly reconciliation drift alert playbook",
+      "custom_title": null,
+      "updated_at": "2026-09-02T06:00:00Z",
+      "health": "complete",
+      "labels": [
+        "ops",
+        "reconciliation"
+      ],
+      "rooms": [
+        "ledger-reliability"
+      ],
+      "search_text": "Compares clearing house settlement CSV against journal balances and flags unposted pending holds older than 48 hours."
+    },
+    {
+      "source_id": "grok:fixture:nordic-01",
+      "project_key": "git:sha256:nordic-itinerary",
+      "canonical_wing": "/workspace/nordic-itinerary",
+      "project_hint": "/workspace/nordic-itinerary",
+      "adapter": "grok",
+      "native_id": "nordic-01",
+      "handle": "G5",
+      "title": "Bergen to Flam fjord ferry timetable",
+      "custom_title": null,
+      "updated_at": "2026-07-25T20:00:00Z",
+      "health": "complete",
+      "labels": [
+        "norway",
+        "ferry"
+      ],
+      "rooms": [
+        "scandinavia-trip"
+      ],
+      "search_text": "Morning express boat departs Strandkaiterminalen at 08:00 and reaches Flam pier by 13:25 with luggage lockers near the rail depot."
+    },
+    {
+      "source_id": "openclaw:fixture:nordic-02",
+      "project_key": "git:sha256:nordic-itinerary",
+      "canonical_wing": "/workspace/nordic-itinerary",
+      "project_hint": "/workspace/nordic-itinerary",
+      "adapter": "openclaw",
+      "native_id": "nordic-02",
+      "handle": "W2",
+      "title": "Oslo rail pass seat reservation rules",
+      "custom_title": null,
+      "updated_at": "2026-08-05T19:15:00Z",
+      "health": "complete",
+      "labels": [
+        "norway",
+        "rail"
+      ],
+      "rooms": [
+        "scandinavia-trip"
+      ],
+      "search_text": "Vy Bergen Line requires mandatory seat reservations during summer peak; book quiet carriage window seats on the south side."
+    },
+    {
+      "source_id": "claude:fixture:nordic-03",
+      "project_key": "git:sha256:nordic-itinerary",
+      "canonical_wing": "/workspace/nordic-itinerary",
+      "project_hint": "/workspace/nordic-itinerary",
+      "adapter": "claude",
+      "native_id": "nordic-03",
+      "handle": "L7",
+      "title": "Tromso winter aurora gear checklist",
+      "custom_title": null,
+      "updated_at": "2026-08-19T21:00:00Z",
+      "health": "complete",
+      "labels": [
+        "arctic",
+        "packing"
+      ],
+      "rooms": [
+        "scandinavia-trip"
+      ],
+      "search_text": "Pack merino base layers, spare lithium camera batteries kept inside coat pockets, crampon traction cleats, and red-light headlamp."
+    },
+    {
+      "source_id": "grok:fixture:nordic-04",
+      "project_key": "git:sha256:nordic-itinerary",
+      "canonical_wing": "/workspace/nordic-itinerary",
+      "project_hint": "/workspace/nordic-itinerary",
+      "adapter": "grok",
+      "native_id": "nordic-04",
+      "handle": "G6",
+      "title": "Copenhagen bakery and coffee map",
+      "custom_title": null,
+      "updated_at": "2026-08-22T18:30:00Z",
+      "health": "complete",
+      "labels": [
+        "denmark",
+        "food"
+      ],
+      "rooms": [
+        "scandinavia-trip"
+      ],
+      "search_text": "Cardamom buns in Norrebro, filter roast pourover near Torvehallerne, and bicycle rental hours around Nyhavn."
+    },
+    {
+      "source_id": "codex:fixture:loom-01",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "codex",
+      "native_id": "loom-01",
+      "handle": "C9",
+      "title": "Frontmatter provenance linter design",
+      "custom_title": null,
+      "updated_at": "2026-08-10T10:00:00Z",
+      "health": "complete",
+      "labels": [
+        "wiki",
+        "linter"
+      ],
+      "rooms": [
+        "knowledge-base"
+      ],
+      "search_text": "Validate YAML frontmatter status field (draft vs compiled) and detect broken wikilink targets using pure Rust."
+    },
+    {
+      "source_id": "opencode:fixture:loom-02",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "opencode",
+      "native_id": "loom-02",
+      "handle": "O4",
+      "title": "Read-only archive snapshot exporter",
+      "custom_title": null,
+      "updated_at": "2026-08-24T13:45:00Z",
+      "health": "complete",
+      "labels": [
+        "export",
+        "privacy"
+      ],
+      "rooms": [
+        "knowledge-base"
+      ],
+      "search_text": "Generates read-only Markdown bundles with deterministic SHA-256 content hashes and strips API credentials before disk write."
+    },
+    {
+      "source_id": "claude:fixture:loom-03",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "claude",
+      "native_id": "loom-03",
+      "handle": "L8",
+      "title": "Decision: local metadata store v1 JSON files",
+      "custom_title": null,
+      "updated_at": "2026-05-15T10:00:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "storage"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Local metadata store decision: persist note backlinks and timestamps as flat JSON files inside .loom/cache."
+    },
+    {
+      "source_id": "codex:fixture:loom-04",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "codex",
+      "native_id": "loom-04",
+      "handle": "C10",
+      "title": "Decision: local metadata store v2 SQLite WAL",
+      "custom_title": null,
+      "updated_at": "2026-09-25T15:00:00Z",
+      "health": "complete",
+      "labels": [
+        "decision",
+        "storage"
+      ],
+      "rooms": [
+        "architecture-decisions"
+      ],
+      "search_text": "Superseded flat JSON files local metadata store decision: consolidate backlinks, tags, and FTS index into a single SQLite WAL database."
+    },
+    {
+      "source_id": "cursor:fixture:loom-05",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "cursor",
+      "native_id": "loom-05",
+      "handle": "R3",
+      "title": "Derived note indexing log",
+      "custom_title": "Backlink Graph Pruning Algorithm",
+      "updated_at": "2026-09-01T11:00:00Z",
+      "health": "complete",
+      "labels": [
+        "graph"
+      ],
+      "rooms": [
+        "knowledge-base"
+      ],
+      "search_text": "Removes cyclic orphan references during incremental Markdown note indexing."
+    },
+    {
+      "source_id": "openclaw:fixture:loom-06",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "openclaw",
+      "native_id": "loom-06",
+      "handle": "W3",
+      "title": "Embedding model benchmark notes",
+      "custom_title": null,
+      "updated_at": "2026-09-14T09:30:00Z",
+      "health": "complete",
+      "labels": [
+        "embeddings",
+        "ollama"
+      ],
+      "rooms": [
+        "knowledge-base"
+      ],
+      "search_text": "Evaluated nomic-embed-text 768-dim cosine similarity on localhost Ollama with zero cloud calls and sub-5ms in-process scoring."
+    },
+    {
+      "source_id": "grok:fixture:loom-07",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "grok",
+      "native_id": "loom-07",
+      "handle": "G7",
+      "title": "Generic migration checklist",
+      "custom_title": null,
+      "updated_at": "2026-09-19T08:00:00Z",
+      "health": "complete",
+      "labels": [
+        "ops"
+      ],
+      "rooms": [
+        "knowledge-base"
+      ],
+      "search_text": "Backup index file, verify schema version pragma, run read-only smoke queries, and confirm zero regressions."
+    },
+    {
+      "source_id": "codex:fixture:loom-08",
+      "project_key": "git:sha256:obsidian-loom",
+      "canonical_wing": "/workspace/obsidian-loom",
+      "project_hint": "/workspace/obsidian-loom",
+      "adapter": "codex",
+      "native_id": "loom-08",
+      "handle": "C11",
+      "title": "Daily standup scratchpad",
+      "custom_title": null,
+      "updated_at": "2026-09-20T08:00:00Z",
+      "health": "complete",
+      "labels": [
+        "notes"
+      ],
+      "rooms": [
+        "knowledge-base"
+      ],
+      "search_text": "Reviewed broadphase benchmarks, gateway TLS fixes, and ledger billing exports with zero blockers."
+    }
+  ],
+  "queries": [
+    {
+      "id": "q01",
+      "split": "tuning",
+      "category": "exact_lookup",
+      "query": "crates/helios-physics/src/broadphase.rs",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:helios-engine",
+      "expected_ids": [
+        "codex:fixture:helios-01"
+      ],
+      "forbidden_ids": [
+        "openclaw:fixture:atlas-06",
+        "codex:fixture:loom-08"
+      ],
+      "notes": "Exact file-path lookup with slashes, hyphens, and dot extension"
+    },
+    {
+      "id": "q02",
+      "split": "tuning",
+      "category": "exact_lookup",
+      "query": "zero-copy",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:helios-engine",
+      "expected_ids": [
+        "claude:fixture:helios-02"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:cobalt-01",
+        "codex:fixture:loom-08"
+      ],
+      "notes": "Hyphenated token; title match (helios-02) must outrank body-only mention (helios-03)"
+    },
+    {
+      "id": "q03",
+      "split": "tuning",
+      "category": "exact_lookup",
+      "query": "rate-limiter x-forwarded-for",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:cobalt-gateway",
+      "expected_ids": [
+        "codex:fixture:cobalt-01"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:helios-01",
+        "codex:fixture:loom-08"
+      ],
+      "notes": "Multi-token hyphenated lookup"
+    },
+    {
+      "id": "q04",
+      "split": "tuning",
+      "category": "exact_lookup",
+      "query": "firmware/bme280/driver.c",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:verbena-farm",
+      "expected_ids": [
+        "codex:fixture:verbena-01"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:atlas-01"
+      ],
+      "notes": "Exact firmware C file path lookup"
+    },
+    {
+      "id": "q05",
+      "split": "tuning",
+      "category": "exact_lookup",
+      "query": "Backlink Graph Pruning",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:obsidian-loom",
+      "expected_ids": [
+        "cursor:fixture:loom-05"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:loom-01"
+      ],
+      "notes": "Matches custom title from session_overrides indexed in FTS5 title column"
+    },
+    {
+      "id": "q06",
+      "split": "held_out",
+      "category": "exact_lookup",
+      "query": "v2/migrations/004_ledger_idx.sql",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:atlas-ledger",
+      "expected_ids": [
+        "codex:fixture:atlas-01"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:loom-08",
+        "grok:fixture:loom-07"
+      ],
+      "notes": "Frozen held-out SQL migration file path with slashes, underscores, and extension"
+    },
+    {
+      "id": "q07",
+      "split": "held_out",
+      "category": "exact_lookup",
+      "query": "read-only Markdown bundles",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:obsidian-loom",
+      "expected_ids": [
+        "opencode:fixture:loom-02"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:cobalt-01"
+      ],
+      "notes": "Frozen held-out hyphenated exact phrase lookup"
+    },
+    {
+      "id": "q08",
+      "split": "held_out",
+      "category": "exact_lookup",
+      "query": "nomic-embed-text",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:obsidian-loom",
+      "expected_ids": [
+        "openclaw:fixture:loom-06"
+      ],
+      "forbidden_ids": [
+        "claude:fixture:helios-02"
+      ],
+      "notes": "Frozen held-out hyphenated model identifier lookup"
+    },
+    {
+      "id": "q09",
+      "split": "held_out",
+      "category": "exact_lookup",
+      "query": "scandinavia-trip",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:nordic-itinerary",
+      "expected_ids": [
+        "grok:fixture:nordic-01",
+        "openclaw:fixture:nordic-02",
+        "claude:fixture:nordic-03",
+        "grok:fixture:nordic-04"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:verbena-01",
+        "codex:fixture:loom-08"
+      ],
+      "notes": "Frozen held-out Room name lookup via capsules_fts labels column"
+    },
+    {
+      "id": "q10",
+      "split": "held_out",
+      "category": "exact_lookup",
+      "query": "Strandkaiterminalen",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:nordic-itinerary",
+      "expected_ids": [
+        "grok:fixture:nordic-01"
+      ],
+      "forbidden_ids": [
+        "openclaw:fixture:nordic-02"
+      ],
+      "notes": "Frozen held-out proper noun lookup"
+    },
+    {
+      "id": "q11",
+      "split": "tuning",
+      "category": "paraphrase",
+      "query": "duplicate invoice charges webhook retry",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:atlas-ledger",
+      "expected_ids": [
+        "claude:fixture:atlas-02"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:verbena-01"
+      ],
+      "notes": "Paraphrase with stemmed lexical overlap"
+    },
+    {
+      "id": "q12",
+      "split": "tuning",
+      "category": "paraphrase",
+      "query": "prevent brute force login storms",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:cobalt-gateway",
+      "expected_ids": [
+        "cursor:fixture:cobalt-02"
+      ],
+      "forbidden_ids": [
+        "grok:fixture:nordic-01"
+      ],
+      "notes": "Pure semantic paraphrase for tuning hybrid embedding recall"
+    },
+    {
+      "id": "q13",
+      "split": "tuning",
+      "category": "paraphrase",
+      "query": "keep greenhouse humidity steady overnight",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:verbena-farm",
+      "expected_ids": [
+        "claude:fixture:verbena-02"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:atlas-01"
+      ],
+      "notes": "Pure semantic paraphrase for tuning hybrid embedding recall"
+    },
+    {
+      "id": "q14",
+      "split": "tuning",
+      "category": "paraphrase",
+      "query": "YAML frontmatter broken wikilinks",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:obsidian-loom",
+      "expected_ids": [
+        "codex:fixture:loom-01"
+      ],
+      "forbidden_ids": [
+        "grok:fixture:cobalt-03"
+      ],
+      "notes": "Paraphrase with stemmed lexical overlap"
+    },
+    {
+      "id": "q15",
+      "split": "tuning",
+      "category": "paraphrase",
+      "query": "Doppler pitch clicks aliasing",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:helios-engine",
+      "expected_ids": [
+        "opencode:fixture:helios-06"
+      ],
+      "forbidden_ids": [
+        "grok:fixture:verbena-03"
+      ],
+      "notes": "Paraphrase with domain lexical overlap"
+    },
+    {
+      "id": "q16",
+      "split": "held_out",
+      "category": "paraphrase",
+      "query": "stop battery nodes rebooting repeatedly on overcast days",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:verbena-farm",
+      "expected_ids": [
+        "grok:fixture:verbena-03"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:cobalt-01"
+      ],
+      "notes": "Frozen held-out pure semantic paraphrase (hybrid recall target for tang-8ry.5)"
+    },
+    {
+      "id": "q17",
+      "split": "held_out",
+      "category": "paraphrase",
+      "query": "fractional penny mismatch when dividing tax across items",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:atlas-ledger",
+      "expected_ids": [
+        "grok:fixture:atlas-03"
+      ],
+      "forbidden_ids": [
+        "grok:fixture:nordic-04"
+      ],
+      "notes": "Frozen held-out pure semantic paraphrase (hybrid recall target for tang-8ry.5)"
+    },
+    {
+      "id": "q18",
+      "split": "held_out",
+      "category": "paraphrase",
+      "query": "cold weather photography clothing and battery tips for northern lights",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:nordic-itinerary",
+      "expected_ids": [
+        "claude:fixture:nordic-03"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:helios-01"
+      ],
+      "notes": "Frozen held-out pure semantic paraphrase (hybrid recall target for tang-8ry.5)"
+    },
+    {
+      "id": "q19",
+      "split": "held_out",
+      "category": "paraphrase",
+      "query": "TLS keepalive sockets leaked GOAWAY",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:cobalt-gateway",
+      "expected_ids": [
+        "opencode:fixture:cobalt-06"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:loom-08"
+      ],
+      "notes": "Frozen held-out paraphrase with lexical overlap"
+    },
+    {
+      "id": "q20",
+      "split": "held_out",
+      "category": "paraphrase",
+      "query": "quiet carriage window seats Bergen Line",
+      "sort": "relevance",
+      "expected_project_key": "git:sha256:nordic-itinerary",
+      "expected_ids": [
+        "openclaw:fixture:nordic-02"
+      ],
+      "forbidden_ids": [
+        "grok:fixture:nordic-04"
+      ],
+      "notes": "Frozen held-out paraphrase with lexical overlap"
+    },
+    {
+      "id": "q21",
+      "split": "tuning",
+      "category": "superseded_decision",
+      "query": "physics job scheduler decision",
+      "sort": "recent",
+      "expected_project_key": "git:sha256:helios-engine",
+      "expected_ids": [
+        "claude:fixture:helios-05"
+      ],
+      "superseded_ids": [
+        "codex:fixture:helios-04"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:atlas-04"
+      ],
+      "notes": "Pinned fibers supersedes Rayon under --sort recent"
+    },
+    {
+      "id": "q22",
+      "split": "tuning",
+      "category": "superseded_decision",
+      "query": "session token signing decision",
+      "sort": "recent",
+      "expected_project_key": "git:sha256:cobalt-gateway",
+      "expected_ids": [
+        "codex:fixture:cobalt-05"
+      ],
+      "superseded_ids": [
+        "claude:fixture:cobalt-04"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:verbena-04"
+      ],
+      "notes": "Ed25519 EdDSA supersedes HS256 under --sort recent"
+    },
+    {
+      "id": "q23",
+      "split": "held_out",
+      "category": "superseded_decision",
+      "query": "sensor telemetry transport decision",
+      "sort": "recent",
+      "expected_project_key": "git:sha256:verbena-farm",
+      "expected_ids": [
+        "opencode:fixture:verbena-05"
+      ],
+      "superseded_ids": [
+        "codex:fixture:verbena-04"
+      ],
+      "forbidden_ids": [
+        "claude:fixture:cobalt-04"
+      ],
+      "notes": "Frozen held-out: CoAP over Thread supersedes MQTT over WiFi under --sort recent"
+    },
+    {
+      "id": "q24",
+      "split": "held_out",
+      "category": "superseded_decision",
+      "query": "async event bus decision",
+      "sort": "recent",
+      "expected_project_key": "git:sha256:atlas-ledger",
+      "expected_ids": [
+        "claude:fixture:atlas-05"
+      ],
+      "superseded_ids": [
+        "codex:fixture:atlas-04"
+      ],
+      "forbidden_ids": [
+        "claude:fixture:loom-03"
+      ],
+      "notes": "Frozen held-out: NATS JetStream supersedes RabbitMQ under --sort recent"
+    },
+    {
+      "id": "q25",
+      "split": "held_out",
+      "category": "superseded_decision",
+      "query": "local metadata store decision",
+      "sort": "recent",
+      "expected_project_key": "git:sha256:obsidian-loom",
+      "expected_ids": [
+        "codex:fixture:loom-04"
+      ],
+      "superseded_ids": [
+        "claude:fixture:loom-03"
+      ],
+      "forbidden_ids": [
+        "codex:fixture:atlas-04"
+      ],
+      "notes": "Frozen held-out: SQLite WAL supersedes flat JSON files under --sort recent"
+    },
+    {
+      "id": "q26",
+      "split": "tuning",
+      "category": "negative_control",
+      "query": "kubernetes istio envoy sidecar",
+      "sort": "relevance",
+      "expected_project_key": null,
+      "expected_ids": [],
+      "forbidden_ids": [
+        "codex:fixture:cobalt-01",
+        "opencode:fixture:cobalt-06"
+      ],
+      "notes": "Negative control: service mesh absent from corpus"
+    },
+    {
+      "id": "q27",
+      "split": "tuning",
+      "category": "negative_control",
+      "query": "sourdough starter hydration schedule",
+      "sort": "relevance",
+      "expected_project_key": null,
+      "expected_ids": [],
+      "forbidden_ids": [
+        "grok:fixture:nordic-04",
+        "claude:fixture:verbena-02"
+      ],
+      "notes": "Negative control: baking absent from corpus"
+    },
+    {
+      "id": "q28",
+      "split": "held_out",
+      "category": "negative_control",
+      "query": "cuda tensorrt fp8 quantization",
+      "sort": "relevance",
+      "expected_project_key": null,
+      "expected_ids": [],
+      "forbidden_ids": [
+        "claude:fixture:helios-02",
+        "openclaw:fixture:loom-06"
+      ],
+      "notes": "Frozen held-out negative control: GPU ML inference absent from corpus"
+    },
+    {
+      "id": "q29",
+      "split": "held_out",
+      "category": "negative_control",
+      "query": "xcode swiftui coredata migration",
+      "sort": "relevance",
+      "expected_project_key": null,
+      "expected_ids": [],
+      "forbidden_ids": [
+        "codex:fixture:atlas-01",
+        "grok:fixture:loom-07"
+      ],
+      "notes": "Frozen held-out negative control: Apple iOS stack absent from corpus"
+    },
+    {
+      "id": "q30",
+      "split": "held_out",
+      "category": "negative_control",
+      "query": "zxq-9182-florb-quux",
+      "sort": "relevance",
+      "expected_project_key": null,
+      "expected_ids": [],
+      "forbidden_ids": [
+        "codex:fixture:helios-01",
+        "codex:fixture:loom-08"
+      ],
+      "notes": "Frozen held-out negative control: synthetic hyphenated nonce"
+    }
+  ]
+}
