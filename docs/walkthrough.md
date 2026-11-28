@@ -77,22 +77,25 @@ Harnesses: codex, grok, opencode
 
 ---
 
-## 4. Export a redacted bundle or deterministic wiki draft
+## 4. Export a redacted bundle or run Karpathy-style wiki ingestion
 
-To hand a clean, redacted packet of excerpts to an agent—or start a compiled wiki article—export directly from the Room:
+Tang intentionally splits wiki work into two clean layers following the [Karpathy LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f):
+
+1. **Tang (deterministic Rust, zero LLM calls)** owns the raw evidence packet, immutable `source_id` references, SHA-256 `capsule_fingerprint`s, read-only `wiki_refs` tracking, and millisecond linting.
+2. **Your LLM agent (on demand)** reads that evidence packet and compiles **real, human-readable, interlinked Markdown wiki articles** (syntheses, concept pages, entity pages, `index.md`, and `log.md`)—never just raw log dumps or placeholder checklists.
 
 ```bash
-# Verbatim-backed, redacted Markdown bundle
+# Verbatim-backed, redacted Markdown bundle for any agent
 tang export bundle edo --out /tmp/edo-bundle.md
 
-# Configure your Markdown wiki directory (Obsidian, Karpathy-style, or OpenClaw wiki)
+# Point Tang at your Obsidian, Karpathy-style, or OpenClaw wiki folder
 tang wiki init --standalone --dir ~/notes/wiki
 
-# Generate a deterministic status: draft scaffold (zero LLM prose)
-tang wiki draft edo --title "Edo Canal Cinema Short" --out ~/notes/wiki/edo-draft.md
+# Step A (Rust): generate a verified status: draft evidence scaffold
+tang wiki draft edo --title "Edo Canal Cinema Short" --out /tmp/edo-draft.md
 ```
 
-The generated draft starts with verified frontmatter tying every cited session to its current `capsule_fingerprint`:
+The draft scaffold locks every cited session to its current `capsule_fingerprint`:
 
 ```yaml
 ---
@@ -109,8 +112,13 @@ tang_sources:
 ---
 ```
 
-Followed by structured `## Key Decisions`, `## Open Questions / Disagreements`, and redacted `## Source Excerpts` ready for human or on-demand agent synthesis.
+**Step B (Agent Karpathy Ingestion):** Ask your agent to ingest the bundle/draft into your wiki. A real ingestion writes:
 
+- A narrative synthesis page (for example `syntheses/edo-canal-cinema-short.md`) with `status: compiled`, chronological evolution, technical tradeoffs, contradictions flagged across sessions, and inline citations.
+- Interlinked concept and entity pages (`concepts/local-wan-comfyui-i2v-pipeline.md`, `entities/beam-edo-cinema-space.md`) connected via Obsidian `[[wikilinks]]`.
+- Bookkeeping updates in `index.md` and chronological `log.md`.
+
+Keep the `tang_sources` frontmatter block on the compiled page and change the single `status: draft` line to `status: compiled`. Because Tang never modifies your Markdown, the wiki stays human-readable in Obsidian while Tang tracks staleness automatically.
 ---
 
 ## 5. Pure-Rust overnight maintenance (zero LLM calls)
