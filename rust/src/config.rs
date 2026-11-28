@@ -148,6 +148,21 @@ pub fn parse_config(input: &str) -> TangConfig {
 /// Update or insert the `[wiki]` section in `path` while preserving all other
 /// sections (including `[project_aliases]`), comments, and unrelated keys.
 pub fn save_wiki_config(path: &Path, dir: &Path, mode: WikiMode) -> Result<()> {
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = match fs::metadata(path) {
+        Ok(meta) => {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o7777)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(TangError::new(
+                "config-io",
+                format!("Failed to inspect config {}: {err}", path.display()),
+            ))
+        }
+    };
+
     let existing = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -193,12 +208,50 @@ pub fn save_wiki_config(path: &Path, dir: &Path, mode: WikiMode) -> Result<()> {
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, updated).map_err(|err| {
-        TangError::new(
-            "config-io",
-            format!("Failed to write temp config {}: {err}", tmp_path.display()),
-        )
-    })?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let target_mode = existing_mode.unwrap_or(0o600);
+        let mut tmp_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(target_mode)
+            .open(&tmp_path)
+            .map_err(|err| {
+                TangError::new(
+                    "config-io",
+                    format!("Failed to create temp config {}: {err}", tmp_path.display()),
+                )
+            })?;
+        if let Err(err) = tmp_file.write_all(updated.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(TangError::new(
+                "config-io",
+                format!("Failed to write temp config {}: {err}", tmp_path.display()),
+            ));
+        }
+        drop(tmp_file);
+        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(target_mode)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(TangError::new(
+                "config-io",
+                format!(
+                    "Failed to set permissions on temp config {}: {err}",
+                    tmp_path.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, updated).map_err(|err| {
+            TangError::new(
+                "config-io",
+                format!("Failed to write temp config {}: {err}", tmp_path.display()),
+            )
+        })?;
+    }
     fs::rename(&tmp_path, path).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
         TangError::new(
@@ -252,14 +305,14 @@ pub fn upsert_wiki_section(existing: &str, dir: &str, mode: WikiMode) -> String 
                 match key.to_ascii_lowercase().as_str() {
                     "dir" => {
                         if !wrote_dir {
-                            out.push(dir_line.clone());
+                            out.push(with_preserved_comment(&dir_line, raw));
                             wrote_dir = true;
                         }
                         continue;
                     }
                     "mode" => {
                         if !wrote_mode {
-                            out.push(mode_line.clone());
+                            out.push(with_preserved_comment(&mode_line, raw));
                             wrote_mode = true;
                         }
                         continue;
@@ -325,7 +378,7 @@ fn parse_section_header(line: &str) -> Option<String> {
     }
 }
 
-fn strip_comment(line: &str) -> &str {
+fn split_comment(line: &str) -> (&str, Option<&str>) {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -348,12 +401,30 @@ fn strip_comment(line: &str) -> &str {
             match ch {
                 '"' => in_double = true,
                 '\'' => in_single = true,
-                '#' => return &line[..idx],
+                '#' => return (&line[..idx], Some(&line[idx..])),
                 _ => {}
             }
         }
     }
-    line
+    (line, None)
+}
+
+fn strip_comment(line: &str) -> &str {
+    split_comment(line).0
+}
+
+fn with_preserved_comment(replacement: &str, original_line: &str) -> String {
+    let (before_comment, comment) = split_comment(original_line);
+    let Some(comment) = comment else {
+        return replacement.to_string();
+    };
+    let trimmed_before = before_comment.trim_end();
+    let sep = &before_comment[trimmed_before.len()..];
+    if sep.is_empty() {
+        format!("{replacement} {comment}")
+    } else {
+        format!("{replacement}{sep}{comment}")
+    }
 }
 
 fn parse_key_value(line: &str) -> Option<(String, String)> {
@@ -513,5 +584,89 @@ legacy = "/mnt/adata/opt/legacy"
         );
         assert_eq!(parsed2.wiki.dir, Some(PathBuf::from("/tmp/wiki-b")));
         assert_eq!(parsed2.wiki.mode, WikiMode::Obsidian);
+    }
+
+    #[test]
+    fn upsert_wiki_preserves_inline_trailing_comments() {
+        let initial = concat!(
+            "[wiki]\n",
+            "dir = \"/tmp/old#dir\"   # primary wiki folder\n",
+            "mode = \"karpathy\" # enforce index links\n",
+            "custom_key = \"keep\" # unrelated key\n",
+        );
+        let updated = upsert_wiki_section(initial, "/tmp/new-wiki", WikiMode::Obsidian);
+        assert!(
+            updated.contains("dir = \"/tmp/new-wiki\"   # primary wiki folder\n"),
+            "updated:\n{updated}"
+        );
+        assert!(
+            updated.contains("mode = \"obsidian\" # enforce index links\n"),
+            "updated:\n{updated}"
+        );
+        assert!(updated.contains("custom_key = \"keep\" # unrelated key\n"));
+
+        let parsed = parse_config(&updated);
+        assert_eq!(parsed.wiki.dir, Some(PathBuf::from("/tmp/new-wiki")));
+        assert_eq!(parsed.wiki.mode, WikiMode::Obsidian);
+
+        // Quoted '#' without a trailing comment must not fabricate a comment.
+        let quoted_hash = "[wiki]\ndir = \"/tmp/has#hash\"\nmode = \"karpathy\"\n";
+        let updated2 = upsert_wiki_section(quoted_hash, "/tmp/clean", WikiMode::Karpathy);
+        assert_eq!(
+            updated2,
+            "[wiki]\ndir = \"/tmp/clean\"\nmode = \"karpathy\"\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_wiki_config_sets_0600_for_new_file_and_preserves_existing_mode() {
+        use super::save_wiki_config;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tang-config-mode-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.toml");
+
+        // 1. New config file must be created with 0o600.
+        save_wiki_config(
+            &cfg_path,
+            PathBuf::from("/tmp/wiki-1").as_path(),
+            WikiMode::Karpathy,
+        )
+        .unwrap();
+        let created_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(created_mode, 0o600);
+
+        // 2. Existing config file with custom permissions (0o640) must preserve 0o640.
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o640)).unwrap();
+        save_wiki_config(
+            &cfg_path,
+            PathBuf::from("/tmp/wiki-2").as_path(),
+            WikiMode::Obsidian,
+        )
+        .unwrap();
+        let preserved_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(preserved_mode, 0o640);
+
+        // 3. Existing config file with 0o600 preserves 0o600.
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        save_wiki_config(
+            &cfg_path,
+            PathBuf::from("/tmp/wiki-3").as_path(),
+            WikiMode::Karpathy,
+        )
+        .unwrap();
+        let kept_600 = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(kept_600, 0o600);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

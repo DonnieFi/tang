@@ -638,6 +638,7 @@ pub fn parse_frontmatter(content: &str) -> ParsedFrontmatter {
     }
 
     let mut page_updated_at: Option<String> = None;
+    let mut in_other_block = false;
     let mut idx = 0usize;
     while idx < fm_lines.len() {
         let raw = fm_lines[idx];
@@ -648,6 +649,11 @@ pub fn parse_frontmatter(content: &str) -> ParsedFrontmatter {
         }
         let indent = leading_spaces(raw);
         if indent == 0 {
+            if in_other_block && is_yaml_seq_item(trimmed) {
+                idx += 1;
+                continue;
+            }
+            in_other_block = false;
             if let Some((key, val_raw)) = split_yaml_kv(trimmed) {
                 match key {
                     "status" => {
@@ -693,9 +699,18 @@ pub fn parse_frontmatter(content: &str) -> ParsedFrontmatter {
                             );
                         }
                     }
-                    _ => {}
+                    _ => {
+                        let inline = strip_yaml_comment(val_raw).trim();
+                        if starts_yaml_block(inline) {
+                            in_other_block = true;
+                        }
+                    }
                 }
             }
+        } else if !in_other_block {
+            parsed
+                .errors
+                .push(format!("Unexpected indented frontmatter line: '{trimmed}'"));
         }
         idx += 1;
     }
@@ -839,10 +854,7 @@ fn parse_tang_sources_block(
             continue;
         }
         let indent = leading_spaces(raw);
-        let is_seq_item = trimmed == "-"
-            || trimmed.starts_with("- ")
-            || trimmed.starts_with("-\t")
-            || trimmed.starts_with("-{");
+        let is_seq_item = is_yaml_seq_item(trimmed);
 
         if indent == 0 && !is_seq_item {
             break;
@@ -882,6 +894,13 @@ fn parse_tang_sources_block(
             }
         } else {
             errors.push("tang_sources must be a YAML list of source objects".to_string());
+            while idx < lines.len() {
+                let next_trimmed = strip_yaml_comment(lines[idx]).trim();
+                if !next_trimmed.is_empty() && leading_spaces(lines[idx]) == 0 {
+                    break;
+                }
+                idx += 1;
+            }
             break;
         }
         idx += 1;
@@ -992,6 +1011,29 @@ fn leading_spaces(line: &str) -> usize {
     line.bytes()
         .take_while(|b| *b == b' ' || *b == b'\t')
         .count()
+}
+
+fn is_yaml_seq_item(trimmed: &str) -> bool {
+    trimmed == "-"
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("-\t")
+        || trimmed.starts_with("-{")
+}
+
+fn starts_yaml_block(inline: &str) -> bool {
+    if inline.is_empty() {
+        return true;
+    }
+    if (inline.starts_with('[') && !inline.ends_with(']'))
+        || (inline.starts_with('{') && !inline.ends_with('}'))
+    {
+        return true;
+    }
+    let mut chars = inline.chars();
+    match chars.next() {
+        Some('|' | '>') => chars.all(|c| c == '-' || c == '+' || c.is_ascii_digit()),
+        _ => false,
+    }
 }
 
 fn strip_yaml_comment(line: &str) -> &str {
@@ -1182,6 +1224,10 @@ fn extract_wikilinks_from_line(line: &str, out: &mut Vec<String>) {
             continue;
         }
         if bytes[i] == b'[' && i + 1 < len && bytes[i + 1] == b'[' {
+            if is_escaped(bytes, i) {
+                i += 1;
+                continue;
+            }
             let content_start = i + 2;
             let mut j = content_start;
             let mut closed = false;
@@ -1207,6 +1253,16 @@ fn extract_wikilinks_from_line(line: &str, out: &mut Vec<String>) {
         }
         i += 1;
     }
+}
+
+fn is_escaped(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = pos;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 1
 }
 
 /// Extract standard Markdown relative links `[text](target.md)` (used in
@@ -1383,23 +1439,30 @@ pub fn sync_wiki(wiki_dir: &Path, database_path: &Path) -> Result<WikiSyncReport
     }
 
     let mut desired: BTreeMap<(String, String), RefRow> = BTreeMap::new();
+    let mut frozen_paths: HashSet<String> = HashSet::new();
     for file in &scan.md_files {
         let fm = parse_frontmatter(&file.content);
+        if !fm.errors.is_empty() {
+            frozen_paths.insert(file.wiki_path.clone());
+            continue;
+        }
         if !fm.has_frontmatter || fm.tang_sources.is_empty() {
             continue;
         }
-        for src in fm.tang_sources {
-            let status = src.status.unwrap_or_else(|| fm.status.clone());
+        let (resolved_sources, _) = resolve_page_sources(&fm);
+        for item in resolved_sources {
+            let src = item.source;
             let compiled_at = src
                 .compiled_at
+                .clone()
                 .or_else(|| fm.compiled_at.clone())
                 .unwrap_or_else(|| file.mtime_rfc3339.clone());
             desired.insert(
-                (src.source_id, file.wiki_path.clone()),
+                (src.source_id.clone(), file.wiki_path.clone()),
                 RefRow {
-                    compiled_fingerprint: src.compiled_fingerprint,
+                    compiled_fingerprint: src.compiled_fingerprint.clone(),
                     compiled_at,
-                    status,
+                    status: item.effective_status.to_string(),
                 },
             );
         }
@@ -1427,6 +1490,9 @@ pub fn sync_wiki(wiki_dir: &Path, database_path: &Path) -> Result<WikiSyncReport
     };
 
     for (source_id, wiki_path) in existing_keys {
+        if frozen_paths.contains(&wiki_path) {
+            continue;
+        }
         if !desired.contains_key(&(source_id.clone(), wiki_path.clone())) {
             tx.execute(
                 "DELETE FROM wiki_refs WHERE source_id = ?1 AND wiki_path = ?2",
@@ -1825,11 +1891,20 @@ pub fn lint_wiki(options: &WikiLintOptions) -> Result<WikiLintReport> {
             }
         }
 
-        // 3. Dead tang_sources & 4. Stale compiled_fingerprint.
+        // 3. Duplicate source_ids, dead tang_sources & 4. Stale compiled_fingerprint.
+        let (resolved_sources, duplicate_sources) = resolve_page_sources(fm);
+        for dup_id in duplicate_sources {
+            issues.push(WikiLintIssue {
+                kind: "duplicate_source".to_string(),
+                severity: "error".to_string(),
+                wiki_path: file.wiki_path.clone(),
+                detail: format!("Duplicate tang_sources entry for source_id '{dup_id}'"),
+            });
+        }
         if let Some(lookup) = session_lookup.as_ref() {
-            for src in &fm.tang_sources {
-                let effective_status = src.status.as_deref().unwrap_or(fm.status.as_str());
-                let is_draft = effective_status.eq_ignore_ascii_case("draft");
+            for item in resolved_sources {
+                let src = item.source;
+                let is_draft = item.effective_status.eq_ignore_ascii_case("draft");
 
                 match lookup.get(&src.source_id) {
                     None => {
@@ -1953,13 +2028,64 @@ fn severity_rank(severity: &str) -> u8 {
     }
 }
 
+fn effective_source_status<'a>(page_status: &'a str, source_status: Option<&'a str>) -> &'a str {
+    if page_status.eq_ignore_ascii_case("draft") {
+        "draft"
+    } else {
+        source_status.unwrap_or(page_status)
+    }
+}
+
+struct ResolvedPageSource<'a> {
+    source: &'a ParsedTangSource,
+    effective_status: &'a str,
+}
+
+fn resolve_page_sources<'a>(
+    fm: &'a ParsedFrontmatter,
+) -> (Vec<ResolvedPageSource<'a>>, Vec<&'a str>) {
+    let mut order: Vec<&'a str> = Vec::new();
+    let mut by_id: HashMap<&'a str, ResolvedPageSource<'a>> = HashMap::new();
+    let mut duplicate_ids: Vec<&'a str> = Vec::new();
+    let mut reported_dups: HashSet<&'a str> = HashSet::new();
+
+    for src in &fm.tang_sources {
+        let sid = src.source_id.as_str();
+        let effective_status = effective_source_status(&fm.status, src.status.as_deref());
+        let candidate = ResolvedPageSource {
+            source: src,
+            effective_status,
+        };
+        match by_id.entry(sid) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                order.push(sid);
+                slot.insert(candidate);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if reported_dups.insert(sid) {
+                    duplicate_ids.push(sid);
+                }
+                let existing_is_draft = slot.get().effective_status.eq_ignore_ascii_case("draft");
+                let candidate_is_draft = candidate.effective_status.eq_ignore_ascii_case("draft");
+                if existing_is_draft && !candidate_is_draft {
+                    slot.insert(candidate);
+                }
+            }
+        }
+    }
+
+    let resolved = order
+        .into_iter()
+        .filter_map(|sid| by_id.remove(sid))
+        .collect();
+    (resolved, duplicate_ids)
+}
+
 fn short_fp(fp: &str) -> String {
     if fp.is_empty() {
         "<missing>".to_string()
-    } else if fp.len() > 12 {
-        fp[..12].to_string()
     } else {
-        fp.to_string()
+        fp.chars().take(12).collect::<String>()
     }
 }
 
@@ -2284,11 +2410,56 @@ fn compact(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_wikilinks, normalize_wikilink_target, parse_frontmatter, prompt_wiki_init,
-        WikiInitTarget,
+        extract_wikilinks, lint_wiki, normalize_wikilink_target, parse_frontmatter,
+        prompt_wiki_init, short_fp, sync_wiki, WikiInitTarget, WikiLintOptions,
     };
     use crate::config::WikiMode;
+    use crate::index_store::open_project_database;
+    use rusqlite::Connection;
+    use std::fs;
     use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tang-wiki-unit-{label}-{}-{stamp}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_session(conn: &Connection, source_id: &str, capsule_fp: &str) {
+        conn.execute(
+            "INSERT INTO sessions(
+                source_id, project_key, adapter, source_namespace, native_id, locator,
+                fingerprint_algorithm, fingerprint_value, project_hint, started_at,
+                updated_at, health, indexed_at, native_available, session_handle, title,
+                canonical_wing
+             ) VALUES (?1, 'pk-1', 'codex', 'default', ?1, '/tmp/log.jsonl', 'sha256', 'nfp',
+                       '/tmp/proj', '2026-11-27T10:00:00Z', '2026-11-27T10:00:00Z', 'complete',
+                       '2026-11-27T10:00:00Z', 1, ?1, 'Title', '/tmp/proj')",
+            [source_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO capsules(
+                source_id, project_key, schema_version, content_json, search_text,
+                capsule_fingerprint, byte_count, updated_at
+             ) VALUES (?1, 'pk-1', 1, '{}', 'Title', ?2, 2, '2026-11-27T10:00:00Z')",
+            [source_id, capsule_fp],
+        )
+        .unwrap();
+    }
 
     #[test]
     fn parses_block_and_flow_tang_sources_frontmatter() {
@@ -2380,5 +2551,364 @@ body
         assert_eq!(mode, WikiMode::Obsidian);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_frontmatter_flags_unexpected_indented_key_and_allows_nested_blocks() {
+        let valid_nested = r#"---
+title: Architecture
+tags:
+  - rust
+  - wiki
+metadata:
+  author: red
+summary: |
+  Multi-line summary
+  stays inside block
+status: compiled
+tang_sources:
+  - source_id: codex:default:s1
+    compiled_fingerprint: fp1
+---
+# Body
+"#;
+        let fm_ok = parse_frontmatter(valid_nested);
+        assert!(
+            fm_ok.errors.is_empty(),
+            "unexpected errors: {:?}",
+            fm_ok.errors
+        );
+        assert_eq!(fm_ok.status, "compiled");
+        assert_eq!(fm_ok.tang_sources.len(), 1);
+
+        let bad_after_scalar = r#"---
+status: compiled
+  tang_sources:
+    - source_id: codex:default:s1
+---
+# Body
+"#;
+        let fm_bad1 = parse_frontmatter(bad_after_scalar);
+        assert!(
+            fm_bad1
+                .errors
+                .iter()
+                .any(|e| e.contains("Unexpected indented frontmatter line")),
+            "expected unexpected indented error, got: {:?}",
+            fm_bad1.errors
+        );
+
+        let bad_leading = "---\n  status: draft\n---\n# Body\n";
+        let fm_bad2 = parse_frontmatter(bad_leading);
+        assert!(
+            fm_bad2
+                .errors
+                .iter()
+                .any(|e| e.contains("Unexpected indented frontmatter line")),
+            "expected unexpected indented error, got: {:?}",
+            fm_bad2.errors
+        );
+    }
+
+    #[test]
+    fn sync_wiki_freezes_wiki_path_when_frontmatter_has_errors() {
+        let tmp = make_temp_dir("freeze");
+        let wiki_dir = tmp.join("wiki");
+        let db_path = tmp.join("index.db");
+        fs::create_dir_all(&wiki_dir).unwrap();
+
+        let conn = open_project_database(&db_path).unwrap();
+        seed_session(&conn, "codex:default:s1", "fp-s1");
+        seed_session(&conn, "codex:default:s2", "fp-s2");
+        seed_session(&conn, "codex:default:s3", "fp-s3");
+        seed_session(&conn, "codex:default:s4", "fp-s4");
+        drop(conn);
+
+        fs::write(
+            wiki_dir.join("good.md"),
+            "---\nstatus: compiled\ntang_sources:\n  - source_id: codex:default:s1\n    compiled_fingerprint: fp-s1\n---\n# Good\n",
+        )
+        .unwrap();
+        fs::write(
+            wiki_dir.join("target.md"),
+            "---\nstatus: compiled\ntang_sources:\n  - source_id: codex:default:s2\n    compiled_fingerprint: fp-s2\n---\n# Target\n",
+        )
+        .unwrap();
+
+        let first = sync_wiki(&wiki_dir, &db_path).unwrap();
+        assert_eq!(first.compiled_refs, 2);
+
+        // Corrupt target.md with both a valid entry (s3) and a broken entry, while updating good.md.
+        fs::write(
+            wiki_dir.join("good.md"),
+            "---\nstatus: compiled\ntang_sources:\n  - source_id: codex:default:s4\n    compiled_fingerprint: fp-s4\n---\n# Good\n",
+        )
+        .unwrap();
+        fs::write(
+            wiki_dir.join("target.md"),
+            "---\nstatus: compiled\n  unexpected_indent: true\ntang_sources:\n  - source_id: codex:default:s3\n    compiled_fingerprint: fp-s3\n---\n# Broken Target\n",
+        )
+        .unwrap();
+
+        let second = sync_wiki(&wiki_dir, &db_path).unwrap();
+        assert_eq!(second.compiled_refs, 2);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT source_id, wiki_path, compiled_fingerprint FROM wiki_refs ORDER BY wiki_path, source_id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "codex:default:s4".to_string(),
+                    "good.md".to_string(),
+                    "fp-s4".to_string()
+                ),
+                (
+                    "codex:default:s2".to_string(),
+                    "target.md".to_string(),
+                    "fp-s2".to_string()
+                ),
+            ]
+        );
+
+        let lint = lint_wiki(&WikiLintOptions {
+            wiki_dir: wiki_dir.clone(),
+            mode: WikiMode::Obsidian,
+            strict_orphans: false,
+            database_path: db_path,
+            database_explicit: true,
+        })
+        .unwrap();
+        assert!(
+            lint.issues.iter().any(|i| i.kind == "invalid_frontmatter"
+                && i.severity == "error"
+                && i.wiki_path == "target.md"),
+            "expected invalid_frontmatter error on target.md, got: {:?}",
+            lint.issues
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn page_draft_precedence_and_duplicate_source_id_handling() {
+        let tmp = make_temp_dir("draft-dup");
+        let wiki_dir = tmp.join("wiki");
+        let db_path = tmp.join("index.db");
+        fs::create_dir_all(&wiki_dir).unwrap();
+
+        let conn = open_project_database(&db_path).unwrap();
+        seed_session(&conn, "codex:default:s1", "fp-current-1");
+        seed_session(&conn, "codex:default:s2", "fp-current-2");
+        seed_session(&conn, "codex:default:s3", "fp-current-3");
+        seed_session(&conn, "codex:default:s4", "fp-current-4");
+        drop(conn);
+
+        // 1. Page-level draft overrides per-source status: compiled.
+        fs::write(
+            wiki_dir.join("draft-wins.md"),
+            r#"---
+status: draft
+tang_sources:
+  - source_id: codex:default:s1
+    status: compiled
+    compiled_fingerprint: fp-old-1
+---
+# Draft Wins
+"#,
+        )
+        .unwrap();
+
+        // 2. Compiled page with duplicate s2: draft first, compiled second -> sync keeps compiled.
+        fs::write(
+            wiki_dir.join("dup-compiled-wins.md"),
+            r#"---
+status: compiled
+tang_sources:
+  - source_id: codex:default:s2
+    status: draft
+    compiled_fingerprint: fp-draft-2
+  - source_id: codex:default:s2
+    status: compiled
+    compiled_fingerprint: fp-current-2
+---
+# Dup Compiled Wins
+"#,
+        )
+        .unwrap();
+
+        // 3. Compiled page with duplicate s3: both compiled -> sync keeps deterministic first.
+        fs::write(
+            wiki_dir.join("dup-first-wins.md"),
+            r#"---
+status: compiled
+tang_sources:
+  - source_id: codex:default:s3
+    compiled_fingerprint: fp-first-3
+  - source_id: codex:default:s3
+    compiled_fingerprint: fp-second-3
+---
+# Dup First Wins
+"#,
+        )
+        .unwrap();
+
+        // 4. Draft page with duplicate s4 (second claims compiled) -> page draft forces both to draft, first kept.
+        fs::write(
+            wiki_dir.join("dup-draft-page.md"),
+            r#"---
+status: draft
+tang_sources:
+  - source_id: codex:default:s4
+    status: draft
+    compiled_fingerprint: fp-first-4
+  - source_id: codex:default:s4
+    status: compiled
+    compiled_fingerprint: fp-second-4
+---
+# Dup Draft Page
+"#,
+        )
+        .unwrap();
+
+        let sync = sync_wiki(&wiki_dir, &db_path).unwrap();
+        assert_eq!(sync.compiled_refs, 2);
+        assert_eq!(sync.draft_refs, 2);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let rows: Vec<(String, String, String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT wiki_path, source_id, status, compiled_fingerprint FROM wiki_refs ORDER BY wiki_path")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "draft-wins.md".to_string(),
+                    "codex:default:s1".to_string(),
+                    "draft".to_string(),
+                    "fp-old-1".to_string()
+                ),
+                (
+                    "dup-compiled-wins.md".to_string(),
+                    "codex:default:s2".to_string(),
+                    "compiled".to_string(),
+                    "fp-current-2".to_string()
+                ),
+                (
+                    "dup-draft-page.md".to_string(),
+                    "codex:default:s4".to_string(),
+                    "draft".to_string(),
+                    "fp-first-4".to_string()
+                ),
+                (
+                    "dup-first-wins.md".to_string(),
+                    "codex:default:s3".to_string(),
+                    "compiled".to_string(),
+                    "fp-first-3".to_string()
+                ),
+            ]
+        );
+
+        let lint = lint_wiki(&WikiLintOptions {
+            wiki_dir: wiki_dir.clone(),
+            mode: WikiMode::Obsidian,
+            strict_orphans: false,
+            database_path: db_path,
+            database_explicit: true,
+        })
+        .unwrap();
+
+        // Page-level draft causes stale_draft_fingerprint (info), NOT stale_fingerprint (warning).
+        assert!(lint.issues.iter().any(|i| {
+            i.wiki_path == "draft-wins.md"
+                && i.kind == "stale_draft_fingerprint"
+                && i.severity == "info"
+        }));
+        assert!(!lint
+            .issues
+            .iter()
+            .any(|i| { i.wiki_path == "draft-wins.md" && i.kind == "stale_fingerprint" }));
+
+        // All three duplicate pages produce duplicate_source errors.
+        for path in [
+            "dup-compiled-wins.md",
+            "dup-first-wins.md",
+            "dup-draft-page.md",
+        ] {
+            assert!(
+                lint.issues.iter().any(|i| {
+                    i.wiki_path == path && i.kind == "duplicate_source" && i.severity == "error"
+                }),
+                "expected duplicate_source error on {path}, got: {:?}",
+                lint.issues
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wikilink_extractor_skips_odd_backslash_escaped_links() {
+        let body = r#"Escaped single: \[[not-a-link-1]]
+Escaped both: \[\[not-a-link-2]] and \\[\[not-a-link-3]]
+Escaped triple: \\\[[not-a-link-4]]
+Even backslashes (real link): \\[[real-link]]
+Escaped outer bracket: \[[[nested-real]]
+"#;
+        let links = extract_wikilinks(body);
+        assert_eq!(links, vec!["real-link", "nested-real"]);
+
+        // Also verify lint_wiki emits no broken_wikilink for escaped wikilinks.
+        let tmp = make_temp_dir("escaped-links");
+        let wiki_dir = tmp.join("wiki");
+        let db_path = tmp.join("index.db");
+        fs::create_dir_all(&wiki_dir).unwrap();
+        fs::write(
+            wiki_dir.join("page.md"),
+            r#"# Escaped
+Do not link \[\[not-a-link]] or \[[also-not-a-link]].
+"#,
+        )
+        .unwrap();
+
+        let lint = lint_wiki(&WikiLintOptions {
+            wiki_dir,
+            mode: WikiMode::Obsidian,
+            strict_orphans: false,
+            database_path: db_path,
+            database_explicit: false,
+        })
+        .unwrap();
+        assert!(
+            lint.issues.is_empty(),
+            "expected no lint issues for escaped wikilinks, got: {:?}",
+            lint.issues
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn short_fp_handles_empty_ascii_and_multibyte_utf8_safely() {
+        assert_eq!(short_fp(""), "<missing>");
+        assert_eq!(short_fp("abc123"), "abc123");
+        assert_eq!(short_fp("0123456789abcdef"), "0123456789ab");
+        // Byte index 12 falls mid-codepoint in both multi-byte strings below.
+        assert_eq!(short_fp("aééééééé"), "aééééééé");
+        assert_eq!(short_fp("🔥αβγδεζηθικλμνξ"), "🔥αβγδεζηθικλ");
     }
 }
