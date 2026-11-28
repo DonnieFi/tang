@@ -950,8 +950,21 @@ fn end_to_end_wiki_draft_sync_excludes_compiled_coverage_and_passes_lint() {
         "expected 0 lint errors, got: {lint_json}"
     );
 
-    // Promote draft to compiled and link from index.md -> compiled_refs == 3, 0 warnings!
-    let promoted = draft_content.replace("status: draft", "status: compiled");
+    // Draft frontmatter must omit per-source status so entries inherit page-level status.
+    assert!(
+        !draft_content.contains("    status: draft"),
+        "per-source status must be omitted from tang_sources:\n{draft_content}"
+    );
+    assert_eq!(
+        draft_content.matches("\nstatus: draft\n").count(),
+        1,
+        "expected exactly one page-level status: draft line:\n{draft_content}"
+    );
+
+    // Promote draft by editing ONLY the single page-level status line (no global replace!)
+    // and linking from index.md -> compiled_refs == 3, 0 warnings!
+    let promoted = draft_content.replacen("\nstatus: draft\n", "\nstatus: compiled\n", 1);
+    assert_ne!(promoted, draft_content);
     fs::write(&out_path, promoted).unwrap();
     let stem = out_path.file_stem().unwrap().to_str().unwrap();
     let index_path = wiki_dir.join("index.md");
@@ -1131,4 +1144,578 @@ fn colliding_wing_basenames_and_symlinked_native_locator_are_handled_safely() {
     );
     assert!(!both.status.success());
     assert!(stderr_str(&both).contains("not both"));
+}
+
+#[test]
+fn wiki_draft_enforces_containment_redacted_filenames_no_overwrite_and_non_empty_fingerprints() {
+    let dir = TempDir::new("draft-hardening");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let db_path = dir.path().join("index.db");
+    let db_arg = db_path.to_str().unwrap();
+    let wiki_dir = dir.path().join("wiki");
+    let wiki_arg = wiki_dir.to_str().unwrap();
+
+    let init_out = run_tang(
+        &home,
+        &["wiki", "init", "--standalone", "--dir", wiki_arg, "--json"],
+    );
+    assert!(init_out.status.success(), "{}", stderr_str(&init_out));
+
+    let conn = open_project_database(&db_path).unwrap();
+    seed_session(
+        &conn,
+        "codex:default:uuid-ok",
+        "git:sha256:repo-ok",
+        "codex",
+        "uuid-ok",
+        "C1",
+        "/work/ok-repo",
+        "/work/ok-repo",
+        "Healthy session",
+        "2026-11-27T10:00:00Z",
+        "",
+        &[("user", "Verified excerpt")],
+        "Verified excerpt",
+    );
+    // Seed a session whose capsule_fingerprint is empty (simulating an un-reindexed row).
+    seed_session(
+        &conn,
+        "codex:default:uuid-empty-fp",
+        "git:sha256:repo-empty",
+        "codex",
+        "uuid-empty-fp",
+        "C2",
+        "/work/empty-fp-repo",
+        "/work/empty-fp-repo",
+        "Missing fingerprint session",
+        "2026-11-27T11:00:00Z",
+        "",
+        &[("user", "Needs reindex")],
+        "Needs reindex",
+    );
+    conn.execute(
+        "UPDATE capsules SET capsule_fingerprint = '' WHERE source_id = 'codex:default:uuid-empty-fp'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // 1. Empty capsule_fingerprint is rejected before rendering or writing any file.
+    let empty_fp_out_path = wiki_dir.join("should-not-exist.md");
+    let empty_fp = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "codex:default:uuid-empty-fp",
+            "--wiki",
+            wiki_arg,
+            "--out",
+            "should-not-exist.md",
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!empty_fp.status.success());
+    let empty_fp_err = stderr_str(&empty_fp);
+    assert!(
+        empty_fp_err.contains("capsule_fingerprint") && empty_fp_err.contains("tang index"),
+        "expected reindex hint for empty fingerprint, got: {empty_fp_err}"
+    );
+    assert!(!empty_fp_out_path.exists());
+
+    // 2. Redacted draft filename: secrets and home paths in --title must NEVER leak
+    //    into the generated filename on disk or into JSON output_path.
+    let secret_draft = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--title",
+            "Auth Audit API_KEY=supersecretfilename999 /home/alice/private",
+            "--wiki",
+            wiki_arg,
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(
+        secret_draft.status.success(),
+        "secret_draft failed: {}",
+        stderr_str(&secret_draft)
+    );
+    let secret_json: Value = serde_json::from_str(&stdout_str(&secret_draft)).unwrap();
+    let secret_out_str = secret_json["output_path"].as_str().unwrap();
+    assert!(
+        !secret_out_str.contains("supersecretfilename999"),
+        "secret leaked into draft filename: {secret_out_str}"
+    );
+    assert!(
+        !secret_out_str.contains("alice"),
+        "home username leaked into draft filename: {secret_out_str}"
+    );
+    let secret_out_path = PathBuf::from(secret_out_str);
+    assert!(secret_out_path.is_file());
+
+    // 3. Exclusive creation by default: re-running without --force fails with file-exists
+    //    and preserves any edits made to the existing file; --force explicitly overwrites.
+    fs::write(&secret_out_path, "PROMOTED HUMAN EDITS").unwrap();
+    let second_no_force = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--title",
+            "Auth Audit API_KEY=supersecretfilename999 /home/alice/private",
+            "--wiki",
+            wiki_arg,
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!second_no_force.status.success());
+    let exists_err = stderr_str(&second_no_force);
+    assert!(
+        exists_err.contains("Refusing to overwrite") && exists_err.contains("--force"),
+        "expected file-exists error mentioning --force, got: {exists_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&secret_out_path).unwrap(),
+        "PROMOTED HUMAN EDITS"
+    );
+
+    let with_force = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--title",
+            "Auth Audit API_KEY=supersecretfilename999 /home/alice/private",
+            "--wiki",
+            wiki_arg,
+            "--force",
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(
+        with_force.status.success(),
+        "--force overwrite failed: {}",
+        stderr_str(&with_force)
+    );
+    assert!(fs::read_to_string(&secret_out_path)
+        .unwrap()
+        .contains("status: draft"));
+
+    // 4. Strict containment when --wiki is provided: BOTH relative and absolute --out
+    //    paths that escape the wiki root must fail closed.
+    let outside_rel = dir.path().join("escaped-rel.md");
+    let bad_rel = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--wiki",
+            wiki_arg,
+            "--out",
+            "../escaped-rel.md",
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!bad_rel.status.success());
+    assert!(!outside_rel.exists());
+
+    let outside_abs = dir.path().join("escaped-abs.md");
+    let bad_abs = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--wiki",
+            wiki_arg,
+            "--out",
+            outside_abs.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!bad_abs.status.success());
+    assert!(
+        stderr_str(&bad_abs).contains("escapes wiki directory"),
+        "stderr: {}",
+        stderr_str(&bad_abs)
+    );
+    assert!(!outside_abs.exists());
+
+    // Absolute path inside wiki with '..' escaping outside must also fail closed.
+    let tricky_abs = wiki_dir.join("notes/../../escaped-tricky.md");
+    let bad_tricky = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--wiki",
+            wiki_arg,
+            "--out",
+            tricky_abs.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!bad_tricky.status.success());
+    assert!(!dir.path().join("escaped-tricky.md").exists());
+
+    // Valid nested relative and absolute paths inside --wiki succeed.
+    let valid_abs = wiki_dir.join("nested/inside-abs.md");
+    let ok_abs = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--wiki",
+            wiki_arg,
+            "--out",
+            valid_abs.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(ok_abs.status.success(), "{}", stderr_str(&ok_abs));
+    assert!(valid_abs.is_file());
+
+    // 5. Symlinked directories and files inside --wiki (even with --force) must fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside_dir = dir.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let escape_link = wiki_dir.join("escape-dir");
+        symlink(&outside_dir, &escape_link).unwrap();
+
+        let bad_escape_rel = run_tang(
+            &home,
+            &[
+                "wiki",
+                "draft",
+                "--sources",
+                "ok-repo/C1",
+                "--wiki",
+                wiki_arg,
+                "--out",
+                "escape-dir/pwn.md",
+                "--database",
+                db_arg,
+            ],
+        );
+        assert!(!bad_escape_rel.status.success());
+        assert!(stderr_str(&bad_escape_rel).contains("symlink"));
+        assert!(!outside_dir.join("pwn.md").exists());
+
+        let bad_escape_abs = run_tang(
+            &home,
+            &[
+                "wiki",
+                "draft",
+                "--sources",
+                "ok-repo/C1",
+                "--wiki",
+                wiki_arg,
+                "--out",
+                escape_link.join("pwn-abs.md").to_str().unwrap(),
+                "--database",
+                db_arg,
+            ],
+        );
+        assert!(!bad_escape_abs.status.success());
+        assert!(stderr_str(&bad_escape_abs).contains("symlink"));
+        assert!(!outside_dir.join("pwn-abs.md").exists());
+
+        // Internal symlink directory inside wiki (even pointing within wiki) must be refused.
+        let inner_link = wiki_dir.join("inner-link");
+        symlink(wiki_dir.join("nested"), &inner_link).unwrap();
+        let bad_inner = run_tang(
+            &home,
+            &[
+                "wiki",
+                "draft",
+                "--sources",
+                "ok-repo/C1",
+                "--wiki",
+                wiki_arg,
+                "--out",
+                "inner-link/nope.md",
+                "--database",
+                db_arg,
+            ],
+        );
+        assert!(!bad_inner.status.success());
+        assert!(stderr_str(&bad_inner).contains("symlink"));
+
+        // Symlinked file inside wiki must be refused even with --force.
+        let protected = dir.path().join("protected-target.md");
+        fs::write(&protected, "KEEP INTACT").unwrap();
+        let link_in_wiki = wiki_dir.join("link-in-wiki.md");
+        symlink(&protected, &link_in_wiki).unwrap();
+        let bad_force_link = run_tang(
+            &home,
+            &[
+                "wiki",
+                "draft",
+                "--sources",
+                "ok-repo/C1",
+                "--wiki",
+                wiki_arg,
+                "--out",
+                "link-in-wiki.md",
+                "--force",
+                "--database",
+                db_arg,
+            ],
+        );
+        assert!(!bad_force_link.status.success());
+        assert!(stderr_str(&bad_force_link).contains("symlink"));
+        assert_eq!(fs::read_to_string(&protected).unwrap(), "KEEP INTACT");
+    }
+
+    // 6. Containment also applies when wiki dir is resolved via --config.
+    let cfg_path = home.join(".tang/config.toml");
+    let cfg_escape = dir.path().join("escaped-via-config.md");
+    let bad_cfg_out = run_tang(
+        &home,
+        &[
+            "wiki",
+            "draft",
+            "--sources",
+            "ok-repo/C1",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--out",
+            cfg_escape.to_str().unwrap(),
+            "--database",
+            db_arg,
+        ],
+    );
+    assert!(!bad_cfg_out.status.success());
+    assert!(
+        stderr_str(&bad_cfg_out).contains("escapes wiki directory"),
+        "stderr: {}",
+        stderr_str(&bad_cfg_out)
+    );
+    assert!(!cfg_escape.exists());
+}
+
+#[test]
+fn global_handle_disambiguation_and_raw_before_redacted_target_matching() {
+    let dir = TempDir::new("global-disambiguation");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let db_path = dir.path().join("index.db");
+    let db_arg = db_path.to_str().unwrap();
+
+    let conn = open_project_database(&db_path).unwrap();
+    // 1. Two sessions under different home directories whose redacted wings BOTH
+    //    collapse to "~/work/app" while sharing handle C1.
+    seed_session(
+        &conn,
+        "codex:default:uuid-alice",
+        "git:sha256:alice-app",
+        "codex",
+        "uuid-alice",
+        "C1",
+        "/home/alice/work/app",
+        "/home/alice/work/app",
+        "Alice app session",
+        "2026-11-27T09:00:00Z",
+        "",
+        &[("user", "Alice work")],
+        "Alice work",
+    );
+    seed_session(
+        &conn,
+        "codex:default:uuid-bob",
+        "git:sha256:bob-app",
+        "codex",
+        "uuid-bob",
+        "C1",
+        "/home/bob/work/app",
+        "/home/bob/work/app",
+        "Bob app session",
+        "2026-11-27T10:00:00Z",
+        "",
+        &[("user", "Bob work")],
+        "Bob work",
+    );
+    // 2. Two sessions in the SAME project with case-variant handles ("G1" vs "g1")
+    //    both match UPPER(session_handle) = 'G1' -> must fall back to source_id.
+    seed_session(
+        &conn,
+        "grok:default:dup-1",
+        "git:sha256:same-proj",
+        "grok",
+        "dup-1",
+        "G1",
+        "/work/shared-proj",
+        "/work/shared-proj",
+        "Same project first G1",
+        "2026-11-27T11:00:00Z",
+        "",
+        &[("user", "First G1")],
+        "First G1",
+    );
+    seed_session(
+        &conn,
+        "grok:default:dup-2",
+        "git:sha256:same-proj",
+        "grok",
+        "dup-2",
+        "g1",
+        "/work/shared-proj",
+        "/work/shared-proj",
+        "Same project second g1",
+        "2026-11-27T12:00:00Z",
+        "",
+        &[("user", "Second g1")],
+        "Second g1",
+    );
+    // 3. Two sessions with colliding basenames (/work/alpha/svc vs /work/beta/svc)
+    //    sharing handle O1; only alpha will be added to a room to verify DB-wide checks.
+    seed_session(
+        &conn,
+        "opencode:default:alpha-svc",
+        "git:sha256:alpha-svc",
+        "opencode",
+        "alpha-svc",
+        "O1",
+        "/work/alpha/svc",
+        "/work/alpha/svc",
+        "Alpha service",
+        "2026-11-27T13:00:00Z",
+        "",
+        &[("user", "Alpha svc")],
+        "Alpha svc",
+    );
+    seed_session(
+        &conn,
+        "opencode:default:beta-svc",
+        "git:sha256:beta-svc",
+        "opencode",
+        "beta-svc",
+        "O1",
+        "/work/beta/svc",
+        "/work/beta/svc",
+        "Beta service",
+        "2026-11-27T14:00:00Z",
+        "",
+        &[("user", "Beta svc")],
+        "Beta svc",
+    );
+    drop(conn);
+
+    // Raw exact full path "/home/alice/work/app/C1" MUST resolve uniquely to Alice
+    // (must NOT collapse with Bob via redacted "~/work/app").
+    let add_alice = run_tang(
+        &home,
+        &[
+            "room",
+            "add",
+            "solo",
+            "/home/alice/work/app/C1",
+            "grok:default:dup-1",
+            "/work/alpha/svc/O1",
+            "--database",
+            db_arg,
+            "--json",
+        ],
+    );
+    assert!(
+        add_alice.status.success(),
+        "raw exact path resolution failed: {}",
+        stderr_str(&add_alice)
+    );
+    let add_json: Value = serde_json::from_str(&stdout_str(&add_alice)).unwrap();
+    let members = add_json["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3);
+
+    // Alice's row: "app/C1" and "~/work/app/C1" both collide globally with Bob,
+    // so displayed handle MUST fall back to "<project_key>/C1"!
+    assert_eq!(members[0]["source_id"], "codex:default:uuid-alice");
+    assert_eq!(
+        members[0]["project_qualified_handle"],
+        "git:sha256:alice-app/C1"
+    );
+    // dup-1: even "<project_key>/G1" collides globally with dup-2,
+    // so displayed handle MUST fall back to "<source_id>"!
+    assert_eq!(members[1]["source_id"], "grok:default:dup-1");
+    assert_eq!(members[1]["project_qualified_handle"], "grok:default:dup-1");
+    // alpha-svc: ONLY alpha is in the room, yet "svc/O1" collides globally with
+    // beta-svc in the DB, so displayed handle MUST be "/work/alpha/svc/O1"!
+    assert_eq!(members[2]["source_id"], "opencode:default:alpha-svc");
+    assert_eq!(members[2]["project_qualified_handle"], "/work/alpha/svc/O1");
+
+    // Redacted "~/work/app/C1" is still ambiguous across Alice and Bob.
+    let ambig_redacted = run_tang(
+        &home,
+        &["room", "add", "solo", "~/work/app/C1", "--database", db_arg],
+    );
+    assert!(!ambig_redacted.status.success());
+    let ambig_err = stderr_str(&ambig_redacted);
+    assert!(ambig_err.contains("Ambiguous"), "stderr: {ambig_err}");
+    assert!(
+        ambig_err.contains("git:sha256:alice-app/C1"),
+        "stderr: {ambig_err}"
+    );
+    assert!(
+        ambig_err.contains("git:sha256:bob-app/C1"),
+        "stderr: {ambig_err}"
+    );
+
+    // Every displayed handle from 'tang room show' must round-trip cleanly into
+    // 'tang export bundle --sources'.
+    let show_out = run_tang(
+        &home,
+        &["room", "show", "solo", "--database", db_arg, "--json"],
+    );
+    assert!(show_out.status.success());
+    let show_json: Value = serde_json::from_str(&stdout_str(&show_out)).unwrap();
+    let handles: Vec<String> = show_json["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["project_qualified_handle"].as_str().unwrap().to_string())
+        .collect();
+    assert!(handles.contains(&"git:sha256:alice-app/C1".to_string()));
+    assert!(handles.contains(&"grok:default:dup-1".to_string()));
+    assert!(handles.contains(&"/work/alpha/svc/O1".to_string()));
+
+    let mut export_args = vec!["export", "bundle", "--sources"];
+    for h in &handles {
+        export_args.push(h.as_str());
+    }
+    export_args.extend(["--database", db_arg, "--json"]);
+    let exp_out = run_tang(&home, &export_args);
+    assert!(
+        exp_out.status.success(),
+        "round-trip export failed for displayed handles {handles:?}: {}",
+        stderr_str(&exp_out)
+    );
+    let exp_json: Value = serde_json::from_str(&stdout_str(&exp_out)).unwrap();
+    assert_eq!(exp_json["source_count"], 3);
 }

@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path};
 
 const MAX_ROOM_NAME_LEN: usize = 64;
@@ -229,7 +230,7 @@ pub fn add_to_room(
 
     tx.commit().map_err(storage)?;
 
-    let members = build_room_members(&resolved);
+    let members = build_room_members(&conn, &resolved)?;
     Ok(RoomAddResult {
         room,
         added,
@@ -384,10 +385,18 @@ pub fn list_rooms(database_path: &Path) -> Result<Vec<RoomSummary>> {
         }
     }
 
+    let all_handles: BTreeSet<String> = members_by_room
+        .values()
+        .flat_map(|rows| rows.iter())
+        .map(|row| single_line(&row.handle).to_ascii_uppercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let peers_by_handle = load_handle_peers(&conn, &all_handles)?;
+
     let mut summaries = Vec::with_capacity(room_rows.len());
     for (name, description, created_at, updated_at) in room_rows {
         let raw_members = members_by_room.remove(&name).unwrap_or_default();
-        let members = build_room_members(&raw_members);
+        let members = build_room_members_with_peers(&raw_members, &peers_by_handle);
         let (wings, harnesses) = summarize_wings_and_harnesses(&members);
         summaries.push(RoomSummary {
             name,
@@ -431,7 +440,7 @@ pub fn show_room(database_path: &Path, room_name: &str) -> Result<RoomDetail> {
     };
 
     let raw_members = load_room_raw_members(&conn, &room, false)?;
-    let members = build_room_members(&raw_members);
+    let members = build_room_members(&conn, &raw_members)?;
     let (wings, harnesses) = summarize_wings_and_harnesses(&members);
 
     Ok(RoomDetail {
@@ -504,7 +513,7 @@ pub fn load_bundle_sources(
         }
     };
 
-    let members = build_room_members(&raw_rows);
+    let members = build_room_members(&conn, &raw_rows)?;
     let mut exported = Vec::with_capacity(members.len());
     for (raw, member) in raw_rows.into_iter().zip(members) {
         let excerpts = extract_clean_excerpts(&raw);
@@ -534,10 +543,15 @@ pub fn build_export_bundle(
 
 /// Write `content` to `path`, strictly refusing symlink targets (and any
 /// symlinked ancestor components inside `root_guard` if provided).
+///
+/// When `overwrite` is `false`, opens the destination exclusively
+/// (`create_new(true)`) and returns `file-exists` if a regular file is already
+/// present. On Unix, sets `O_NOFOLLOW` so symlink races cannot hijack writes.
 pub fn write_output_no_symlink(
     path: &Path,
     content: &str,
     root_guard: Option<&Path>,
+    overwrite: bool,
 ) -> Result<()> {
     if let Some(root) = root_guard {
         reject_symlink_components_under(root, path)?;
@@ -556,6 +570,15 @@ pub fn write_output_no_symlink(
                     format!("Output path is a directory: {}", path.display()),
                 ));
             }
+            if !overwrite {
+                return Err(TangError::new(
+                    "file-exists",
+                    format!(
+                        "Refusing to overwrite existing output file: {}. Pass --force to overwrite.",
+                        path.display()
+                    ),
+                ));
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -568,38 +591,52 @@ pub fn write_output_no_symlink(
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            if parent != Path::new("/tmp") && parent != Path::new("/var") {
-                if let Ok(meta) = fs::symlink_metadata(parent) {
-                    if meta.file_type().is_symlink() {
-                        return Err(TangError::new(
-                            "symlink-refused",
-                            format!(
-                                "Refusing to write through symlink parent directory: {}",
-                                parent.display()
-                            ),
-                        ));
+            if let Some(root) = root_guard {
+                create_parent_dirs_under_guard(root, parent, path)?;
+                reject_symlink_components_under(root, path)?;
+            } else {
+                if parent != Path::new("/tmp") && parent != Path::new("/var") {
+                    if let Ok(meta) = fs::symlink_metadata(parent) {
+                        if meta.file_type().is_symlink() {
+                            return Err(TangError::new(
+                                "symlink-refused",
+                                format!(
+                                    "Refusing to write through symlink parent directory: {}",
+                                    parent.display()
+                                ),
+                            ));
+                        }
                     }
                 }
-            }
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    TangError::new(
-                        "output",
-                        format!(
-                            "Failed to create output directory {}: {err}",
-                            parent.display()
-                        ),
-                    )
-                })?;
-            }
-            // Re-verify parent under root_guard after creation.
-            if let Some(root) = root_guard {
-                reject_symlink_components_under(root, path)?;
+                if !parent.exists() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        TangError::new(
+                            "output",
+                            format!(
+                                "Failed to create output directory {}: {err}",
+                                parent.display()
+                            ),
+                        )
+                    })?;
+                }
+                if parent != Path::new("/tmp") && parent != Path::new("/var") {
+                    if let Ok(meta) = fs::symlink_metadata(parent) {
+                        if meta.file_type().is_symlink() {
+                            return Err(TangError::new(
+                                "symlink-refused",
+                                format!(
+                                    "Refusing to write through symlink parent directory: {}",
+                                    parent.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Re-check target immediately before writing.
+    // Re-check target immediately before opening.
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(TangError::new(
@@ -609,7 +646,42 @@ pub fn write_output_no_symlink(
         }
     }
 
-    fs::write(path, content).map_err(|err| {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    if let Some(flags) = unix_o_nofollow() {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(flags);
+    }
+
+    let mut file = opts.open(path).map_err(|err| {
+        if is_symlink_open_error(path, &err) {
+            TangError::new(
+                "symlink-refused",
+                format!("Refusing to write to symlink target: {}", path.display()),
+            )
+        } else if !overwrite && err.kind() == std::io::ErrorKind::AlreadyExists {
+            TangError::new(
+                "file-exists",
+                format!(
+                    "Refusing to overwrite existing output file: {}. Pass --force to overwrite.",
+                    path.display()
+                ),
+            )
+        } else {
+            TangError::new(
+                "output",
+                format!("Failed to write {}: {err}", path.display()),
+            )
+        }
+    })?;
+
+    file.write_all(content.as_bytes()).map_err(|err| {
         TangError::new(
             "output",
             format!("Failed to write {}: {err}", path.display()),
@@ -617,14 +689,171 @@ pub fn write_output_no_symlink(
     })
 }
 
-fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<()> {
-    let Ok(relative) = target.strip_prefix(root) else {
+#[cfg(unix)]
+fn unix_o_nofollow() -> Option<i32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )
+    ))]
+    {
+        Some(0o100000)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        Some(0x20000)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        None
+    }
+}
+
+fn is_symlink_open_error(path: &Path, err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(40) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if err.raw_os_error() == Some(62) {
+        return true;
+    }
+    #[cfg(target_os = "freebsd")]
+    if matches!(err.raw_os_error(), Some(31 | 62)) {
+        return true;
+    }
+    let _ = err;
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn create_parent_dirs_under_guard(root: &Path, parent: &Path, target: &Path) -> Result<()> {
+    if parent == root {
         return Ok(());
+    }
+    let Ok(rel_parent) = parent.strip_prefix(root) else {
+        return Err(TangError::new(
+            "invalid-argument",
+            format!(
+                "Output path must not escape {}: {}",
+                root.display(),
+                target.display()
+            ),
+        ));
     };
     let mut cursor = root.to_path_buf();
+    for component in rel_parent.components() {
+        match component {
+            Component::Normal(part) => {
+                cursor.push(part);
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(TangError::new(
+                            "symlink-refused",
+                            format!(
+                                "Refusing to traverse or write symlink: {}",
+                                cursor.display()
+                            ),
+                        ));
+                    }
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(TangError::new(
+                            "output",
+                            format!(
+                                "Output parent path is not a directory: {}",
+                                cursor.display()
+                            ),
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cursor).map_err(|err| {
+                            TangError::new(
+                                "output",
+                                format!(
+                                    "Failed to create output directory {}: {err}",
+                                    cursor.display()
+                                ),
+                            )
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(TangError::new(
+                            "output",
+                            format!("Cannot inspect {}: {err}", cursor.display()),
+                        ));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    format!(
+                        "Output path must not escape {}: {}",
+                        root.display(),
+                        target.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<()> {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return Err(TangError::new(
+            "invalid-argument",
+            format!(
+                "Output path must not escape {}: {}",
+                root.display(),
+                target.display()
+            ),
+        ));
+    };
+    let mut cursor = root.to_path_buf();
+    let mut saw_normal = false;
     for component in relative.components() {
         match component {
             Component::Normal(part) => {
+                saw_normal = true;
                 cursor.push(part);
                 match fs::symlink_metadata(&cursor) {
                     Ok(meta) if meta.file_type().is_symlink() => {
@@ -646,7 +875,8 @@ fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<()> {
                     }
                 }
             }
-            Component::ParentDir => {
+            Component::CurDir => {}
+            _ => {
                 return Err(TangError::new(
                     "invalid-argument",
                     format!(
@@ -656,8 +886,13 @@ fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<()> {
                     ),
                 ));
             }
-            _ => {}
         }
+    }
+    if !saw_normal {
+        return Err(TangError::new(
+            "output",
+            format!("Output path is a directory: {}", target.display()),
+        ));
     }
     Ok(())
 }
@@ -796,38 +1031,26 @@ fn resolve_session_target(conn: &Connection, raw_token: &str) -> Result<RawSessi
             ));
         }
 
-        let norm_wing = normalize_hint(wing_token).to_ascii_lowercase();
-        let redacted_wing_query =
-            normalize_hint(&redact(wing_token, ContentKind::DisplayMetadata)).to_ascii_lowercase();
-
-        let exact: Vec<RawSessionRow> = candidates
-            .iter()
-            .filter(|row| matches_wing_exact(row, &norm_wing, &redacted_wing_query))
-            .cloned()
-            .collect();
-        if exact.len() == 1 {
-            return Ok(exact.into_iter().next().expect("exact candidate"));
+        let peers: Vec<HandlePeer> = candidates.iter().map(HandlePeer::from_raw).collect();
+        let matched_indices = resolve_qualifier_indices(&peers, wing_token);
+        match matched_indices.len() {
+            0 => {
+                return Err(TangError::new(
+                    "unknown-session",
+                    format!("No session matched '{token}'."),
+                ));
+            }
+            1 => {
+                return Ok(candidates[matched_indices[0]].clone());
+            }
+            _ => {
+                let matched: Vec<RawSessionRow> = matched_indices
+                    .into_iter()
+                    .map(|idx| candidates[idx].clone())
+                    .collect();
+                return Err(ambiguous_error(conn, token, &matched)?);
+            }
         }
-        if exact.len() > 1 {
-            return Err(ambiguous_error(token, &exact));
-        }
-
-        let by_basename: Vec<RawSessionRow> = candidates
-            .iter()
-            .filter(|row| matches_wing_basename(row, &norm_wing))
-            .cloned()
-            .collect();
-        if by_basename.len() == 1 {
-            return Ok(by_basename.into_iter().next().expect("basename candidate"));
-        }
-        if by_basename.len() > 1 {
-            return Err(ambiguous_error(token, &by_basename));
-        }
-
-        return Err(TangError::new(
-            "unknown-session",
-            format!("No session matched '{token}'."),
-        ));
     }
 
     // 3. Looks like a source_id that was not found.
@@ -847,18 +1070,87 @@ fn resolve_session_target(conn: &Connection, raw_token: &str) -> Result<RawSessi
             format!("Session '{token}' was not found in the Tang index."),
         )),
         1 => Ok(candidates.into_iter().next().expect("single candidate")),
-        _ => Err(ambiguous_error(token, &candidates)),
+        _ => Err(ambiguous_error(conn, token, &candidates)?),
     }
 }
 
-fn matches_wing_exact(row: &RawSessionRow, norm_query: &str, redacted_query: &str) -> bool {
+#[derive(Debug, Clone)]
+struct HandlePeer {
+    source_id: String,
+    project_key: String,
+    handle: String,
+    canonical_wing: String,
+    project_hint: String,
+}
+
+impl HandlePeer {
+    fn from_raw(row: &RawSessionRow) -> Self {
+        Self {
+            source_id: row.source_id.clone(),
+            project_key: row.project_key.clone(),
+            handle: row.handle.clone(),
+            canonical_wing: row.canonical_wing.clone(),
+            project_hint: row.project_hint.clone(),
+        }
+    }
+}
+
+fn resolve_qualifier_indices(peers: &[HandlePeer], wing_token: &str) -> Vec<usize> {
+    let norm_wing = normalize_hint(wing_token).to_ascii_lowercase();
+    if norm_wing.is_empty() {
+        return Vec::new();
+    }
+    let redacted_wing_query =
+        normalize_hint(&redact(wing_token, ContentKind::DisplayMetadata)).to_ascii_lowercase();
+
+    // 1. Rank raw exact qualifier matches strictly before redacted matches so
+    //    distinct full paths (e.g. /home/alice/app vs /home/bob/app) never collapse.
+    let raw_exact: Vec<usize> = peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| matches_wing_raw_exact(peer, &norm_wing))
+        .map(|(idx, _)| idx)
+        .collect();
+    if !raw_exact.is_empty() {
+        return raw_exact;
+    }
+
+    // 2. Redacted exact qualifier matches (e.g. ~/work/app copied from output).
+    let redacted_exact: Vec<usize> = peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| matches_wing_redacted_exact(peer, &norm_wing, &redacted_wing_query))
+        .map(|(idx, _)| idx)
+        .collect();
+    if !redacted_exact.is_empty() {
+        return redacted_exact;
+    }
+
+    // 3. Basename qualifier matches.
+    peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| matches_wing_basename(peer, &norm_wing))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn matches_wing_raw_exact(peer: &HandlePeer, norm_query: &str) -> bool {
     let candidates = [
-        normalize_hint(&row.canonical_wing).to_ascii_lowercase(),
-        normalize_hint(&row.project_hint).to_ascii_lowercase(),
-        row.project_key.trim().to_ascii_lowercase(),
-        normalize_hint(&redact(&row.canonical_wing, ContentKind::DisplayMetadata))
+        normalize_hint(&peer.canonical_wing).to_ascii_lowercase(),
+        normalize_hint(&peer.project_hint).to_ascii_lowercase(),
+        peer.project_key.trim().to_ascii_lowercase(),
+    ];
+    candidates
+        .iter()
+        .any(|candidate| !candidate.is_empty() && candidate == norm_query)
+}
+
+fn matches_wing_redacted_exact(peer: &HandlePeer, norm_query: &str, redacted_query: &str) -> bool {
+    let candidates = [
+        normalize_hint(&redact(&peer.canonical_wing, ContentKind::DisplayMetadata))
             .to_ascii_lowercase(),
-        normalize_hint(&redact(&row.project_hint, ContentKind::DisplayMetadata))
+        normalize_hint(&redact(&peer.project_hint, ContentKind::DisplayMetadata))
             .to_ascii_lowercase(),
     ];
     candidates.iter().any(|candidate| {
@@ -866,8 +1158,8 @@ fn matches_wing_exact(row: &RawSessionRow, norm_query: &str, redacted_query: &st
     })
 }
 
-fn matches_wing_basename(row: &RawSessionRow, norm_query: &str) -> bool {
-    for raw in [&row.canonical_wing, &row.project_hint] {
+fn matches_wing_basename(peer: &HandlePeer, norm_query: &str) -> bool {
+    for raw in [&peer.canonical_wing, &peer.project_hint] {
         let norm = normalize_hint(raw).to_ascii_lowercase();
         if norm.is_empty() {
             continue;
@@ -881,20 +1173,24 @@ fn matches_wing_basename(row: &RawSessionRow, norm_query: &str) -> bool {
     false
 }
 
-fn ambiguous_error(token: &str, candidates: &[RawSessionRow]) -> TangError {
-    let members = build_room_members(candidates);
+fn ambiguous_error(
+    conn: &Connection,
+    token: &str,
+    candidates: &[RawSessionRow],
+) -> Result<TangError> {
+    let members = build_room_members(conn, candidates)?;
     let formatted = members
         .iter()
         .map(|m| format!("{} ({})", m.project_qualified_handle, m.source_id))
         .collect::<Vec<_>>()
         .join(", ");
-    TangError::new(
+    Ok(TangError::new(
         "ambiguous-session",
         format!(
             "Ambiguous session target '{token}' matches {} sessions across projects: {formatted}. Disambiguate using a <wing>/<handle> or full source_id.",
             members.len()
         ),
-    )
+    ))
 }
 
 fn load_session_by_source_id(conn: &Connection, source_id: &str) -> Result<Option<RawSessionRow>> {
@@ -1046,36 +1342,84 @@ fn map_raw_session(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<R
     })
 }
 
-fn build_room_members(rows: &[RawSessionRow]) -> Vec<RoomMember> {
-    // Detect colliding short wing basenames across distinct project_keys so
-    // project-qualified handles stay unambiguous in display and frontmatter.
-    let mut slug_projects: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut prepared: Vec<(String, String)> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let wing = display_wing(&row.canonical_wing, &row.project_hint, &row.project_key);
-        let slug = wing_basename(&wing);
-        slug_projects
-            .entry(slug.to_ascii_lowercase())
-            .or_default()
-            .insert(row.project_key.clone());
-        prepared.push((wing, slug));
+fn load_handle_peers(
+    conn: &Connection,
+    handles_upper: &BTreeSet<String>,
+) -> Result<HashMap<String, Vec<HandlePeer>>> {
+    let mut by_handle: HashMap<String, Vec<HandlePeer>> = HashMap::new();
+    if handles_upper.is_empty() {
+        return Ok(by_handle);
     }
+    let session_cols = table_columns(conn, "sessions")?;
+    let has_wing = session_cols.iter().any(|c| c == "canonical_wing");
+    let wing_expr = if has_wing {
+        "COALESCE(canonical_wing, '')"
+    } else {
+        "''"
+    };
 
+    let handles: Vec<String> = handles_upper.iter().cloned().collect();
+    for chunk in handles.chunks(400) {
+        let placeholders = (1..=chunk.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT source_id, project_key, COALESCE(session_handle, ''), {wing_expr}, COALESCE(project_hint, '')
+             FROM sessions
+             WHERE UPPER(COALESCE(session_handle, '')) IN ({placeholders})
+             ORDER BY source_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(storage)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok(HandlePeer {
+                    source_id: row.get(0)?,
+                    project_key: row.get(1)?,
+                    handle: row.get(2)?,
+                    canonical_wing: row.get(3)?,
+                    project_hint: row.get(4)?,
+                })
+            })
+            .map_err(storage)?;
+        for item in rows {
+            let peer = item.map_err(storage)?;
+            let key = single_line(&peer.handle).to_ascii_uppercase();
+            by_handle.entry(key).or_default().push(peer);
+        }
+    }
+    Ok(by_handle)
+}
+
+fn build_room_members(conn: &Connection, rows: &[RawSessionRow]) -> Result<Vec<RoomMember>> {
+    let handles: BTreeSet<String> = rows
+        .iter()
+        .map(|row| single_line(&row.handle).to_ascii_uppercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let peers_by_handle = load_handle_peers(conn, &handles)?;
+    Ok(build_room_members_with_peers(rows, &peers_by_handle))
+}
+
+fn build_room_members_with_peers(
+    rows: &[RawSessionRow],
+    peers_by_handle: &HashMap<String, Vec<HandlePeer>>,
+) -> Vec<RoomMember> {
     rows.iter()
-        .zip(prepared)
-        .map(|(row, (wing, slug))| {
-            let collides = slug_projects
-                .get(&slug.to_ascii_lowercase())
-                .is_some_and(|projects| projects.len() > 1);
-            let wing_label = if collides { wing.clone() } else { slug.clone() };
+        .map(|row| {
+            let wing = display_wing(&row.canonical_wing, &row.project_hint, &row.project_key);
+            let slug = wing_basename(&wing);
             let raw_handle = single_line(&row.handle);
-            let qualified = if raw_handle.is_empty() {
-                row.source_id.clone()
-            } else if wing_label.is_empty() {
-                raw_handle.clone()
-            } else {
-                format!("{wing_label}/{raw_handle}")
-            };
+            let handle_key = raw_handle.to_ascii_uppercase();
+            let fallback_peer = [HandlePeer::from_raw(row)];
+            let peers: &[HandlePeer] = peers_by_handle
+                .get(&handle_key)
+                .map(Vec::as_slice)
+                .filter(|slice| !slice.is_empty())
+                .unwrap_or(&fallback_peer);
+
+            let (wing_label, qualified) =
+                format_disambiguated_handle(row, &raw_handle, &wing, &slug, peers);
             let title = clean_session_title(row);
             RoomMember {
                 source_id: row.source_id.clone(),
@@ -1093,6 +1437,53 @@ fn build_room_members(rows: &[RawSessionRow]) -> Vec<RoomMember> {
             }
         })
         .collect()
+}
+
+fn format_disambiguated_handle(
+    row: &RawSessionRow,
+    raw_handle: &str,
+    wing: &str,
+    slug: &str,
+    peers: &[HandlePeer],
+) -> (String, String) {
+    let default_wing_label = if !slug.is_empty() {
+        slug.to_string()
+    } else {
+        wing.to_string()
+    };
+    if raw_handle.is_empty() || raw_handle.contains('/') {
+        return (default_wing_label, row.source_id.clone());
+    }
+
+    let resolves_uniquely = |qualifier: &str| -> bool {
+        if qualifier.is_empty() {
+            return false;
+        }
+        let matched = resolve_qualifier_indices(peers, qualifier);
+        matched.len() == 1 && peers[matched[0]].source_id == row.source_id
+    };
+
+    if resolves_uniquely(slug) {
+        return (slug.to_string(), format!("{slug}/{raw_handle}"));
+    }
+    if wing != slug && resolves_uniquely(wing) {
+        return (wing.to_string(), format!("{wing}/{raw_handle}"));
+    }
+    let clean_project_key = single_line(&redact(&row.project_key, ContentKind::DisplayMetadata));
+    if resolves_uniquely(&clean_project_key) {
+        let label = if !wing.is_empty() {
+            wing.to_string()
+        } else {
+            clean_project_key.clone()
+        };
+        return (label, format!("{clean_project_key}/{raw_handle}"));
+    }
+    let label = if !wing.is_empty() {
+        wing.to_string()
+    } else {
+        default_wing_label
+    };
+    (label, row.source_id.clone())
 }
 
 fn display_wing(canonical_wing: &str, project_hint: &str, project_key: &str) -> String {

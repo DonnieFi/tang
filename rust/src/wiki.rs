@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
 const DEFAULT_QUEUE_LIMIT: usize = 50;
@@ -2410,6 +2410,7 @@ pub struct WikiDraftOptions {
     pub out_path: Option<PathBuf>,
     pub wiki_dir: Option<PathBuf>,
     pub database_path: PathBuf,
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2435,6 +2436,15 @@ pub fn draft_wiki(options: &WikiDraftOptions) -> Result<WikiDraftResult> {
                 "unavailable-source",
                 format!(
                     "Session '{}' is marked unavailable (native_available = 0) and cannot be drafted into verified tang_sources.",
+                    src.member.source_id
+                ),
+            ));
+        }
+        if src.member.capsule_fingerprint.trim().is_empty() {
+            return Err(TangError::new(
+                "missing-fingerprint",
+                format!(
+                    "Session '{}' has an empty capsule_fingerprint and cannot be drafted into verified tang_sources. Run `tang index` to reindex first.",
                     src.member.source_id
                 ),
             ));
@@ -2465,34 +2475,29 @@ pub fn draft_wiki(options: &WikiDraftOptions) -> Result<WikiDraftResult> {
 
     let (output_path, root_guard): (Option<PathBuf>, Option<PathBuf>) =
         match (options.out_path.as_ref(), options.wiki_dir.as_ref()) {
-            (Some(out), Some(wiki_dir)) if out.is_relative() => {
-                if !wiki_dir.is_dir() {
-                    return Err(TangError::new(
-                        "wiki-not-found",
-                        format!("Wiki directory does not exist: {}", wiki_dir.display()),
-                    ));
-                }
-                (Some(wiki_dir.join(out)), Some(wiki_dir.clone()))
+            (Some(out), Some(wiki_dir)) => {
+                let (target, canonical_root) = resolve_contained_wiki_output(wiki_dir, out)?;
+                (Some(target), Some(canonical_root))
             }
-            (Some(out), _) => (Some(out.clone()), None),
+            (Some(out), None) => (Some(out.clone()), None),
             (None, Some(wiki_dir)) => {
-                if !wiki_dir.is_dir() {
-                    return Err(TangError::new(
-                        "wiki-not-found",
-                        format!("Wiki directory does not exist: {}", wiki_dir.display()),
-                    ));
-                }
-                let slug = draft_filename_slug(room.as_deref(), options.title.as_deref(), &title);
-                (
-                    Some(wiki_dir.join(format!("{slug}.md"))),
-                    Some(wiki_dir.clone()),
-                )
+                let canonical_root = canonicalize_wiki_root(wiki_dir)?;
+                let slug = draft_filename_slug(room.as_deref(), options.title.is_some(), &title);
+                let rel = PathBuf::from(format!("{slug}.md"));
+                let (target, canonical_root) =
+                    resolve_contained_wiki_output_with_root(&canonical_root, wiki_dir, &rel)?;
+                (Some(target), Some(canonical_root))
             }
             (None, None) => (None, None),
         };
 
     if let Some(ref target) = output_path {
-        crate::rooms::write_output_no_symlink(target, &markdown, root_guard.as_deref())?;
+        crate::rooms::write_output_no_symlink(
+            target,
+            &markdown,
+            root_guard.as_deref(),
+            options.force,
+        )?;
     }
 
     Ok(WikiDraftResult {
@@ -2532,7 +2537,6 @@ fn render_wiki_draft_markdown(
             "    compiled_fingerprint: {}",
             yaml_double_quoted(&m.capsule_fingerprint)
         ));
-        lines.push("    status: draft".to_string());
     }
     lines.push("---".to_string());
     lines.push(String::new());
@@ -2659,9 +2663,196 @@ fn draft_single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn draft_filename_slug(room: Option<&str>, explicit_title: Option<&str>, title: &str) -> String {
-    if let Some(raw_title) = explicit_title {
-        let slug = slugify_ascii(raw_title);
+fn canonicalize_wiki_root(wiki_dir: &Path) -> Result<PathBuf> {
+    if !wiki_dir.is_dir() {
+        return Err(TangError::new(
+            "wiki-not-found",
+            format!("Wiki directory does not exist: {}", wiki_dir.display()),
+        ));
+    }
+    fs::canonicalize(wiki_dir).map_err(|err| {
+        TangError::new(
+            "wiki-not-found",
+            format!(
+                "Cannot resolve wiki directory {}: {err}",
+                wiki_dir.display()
+            ),
+        )
+    })
+}
+
+fn resolve_contained_wiki_output(wiki_dir: &Path, out: &Path) -> Result<(PathBuf, PathBuf)> {
+    let canonical_root = canonicalize_wiki_root(wiki_dir)?;
+    resolve_contained_wiki_output_with_root(&canonical_root, wiki_dir, out)
+}
+
+fn resolve_contained_wiki_output_with_root(
+    canonical_root: &Path,
+    raw_wiki_dir: &Path,
+    out: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    if out.is_relative() {
+        let target = resolve_relative_inside_root(canonical_root, out, out)?;
+        return Ok((target, canonical_root.to_path_buf()));
+    }
+
+    // 1. Check raw absolute path directly against canonical_root or raw wiki dir
+    //    before collapsing '..' so symlinked components cannot hide behind '..'.
+    if let Ok(raw_tail) = out.strip_prefix(canonical_root) {
+        let target = resolve_relative_inside_root(canonical_root, raw_tail, out)?;
+        return Ok((target, canonical_root.to_path_buf()));
+    }
+    let raw_wiki_abs = if raw_wiki_dir.is_absolute() {
+        lexical_normalize_path(raw_wiki_dir)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        lexical_normalize_path(&cwd.join(raw_wiki_dir))
+    } else {
+        lexical_normalize_path(raw_wiki_dir)
+    };
+    if let Ok(raw_tail) = out.strip_prefix(&raw_wiki_abs) {
+        let target = resolve_relative_inside_root(canonical_root, raw_tail, out)?;
+        return Ok((target, canonical_root.to_path_buf()));
+    }
+
+    // 2. Lexically normalize absolute paths (handling symlinked ancestor dirs
+    //    above the wiki root, such as /var -> /private/var on macOS).
+    let norm_out = lexical_normalize_path(out);
+    if let Ok(tail) = norm_out.strip_prefix(canonical_root) {
+        let target = resolve_relative_inside_root(canonical_root, tail, out)?;
+        return Ok((target, canonical_root.to_path_buf()));
+    }
+    if let Ok(tail) = norm_out.strip_prefix(&raw_wiki_abs) {
+        let target = resolve_relative_inside_root(canonical_root, tail, out)?;
+        return Ok((target, canonical_root.to_path_buf()));
+    }
+
+    let mut prefix = PathBuf::new();
+    for comp in norm_out.components() {
+        prefix.push(comp.as_os_str());
+        if prefix.is_dir() && fs::canonicalize(&prefix).ok().as_deref() == Some(canonical_root) {
+            if let Ok(tail) = norm_out.strip_prefix(&prefix) {
+                let target = resolve_relative_inside_root(canonical_root, tail, out)?;
+                return Ok((target, canonical_root.to_path_buf()));
+            }
+        }
+    }
+
+    Err(TangError::new(
+        "invalid-argument",
+        format!(
+            "Output path escapes wiki directory {}: {}",
+            canonical_root.display(),
+            out.display()
+        ),
+    ))
+}
+
+fn resolve_relative_inside_root(
+    canonical_root: &Path,
+    rel: &Path,
+    original_out: &Path,
+) -> Result<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                parts.push(part.to_os_string());
+                let mut cursor = canonical_root.to_path_buf();
+                for seg in &parts {
+                    cursor.push(seg);
+                }
+                check_path_not_symlink(&cursor)?;
+            }
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(TangError::new(
+                        "invalid-argument",
+                        format!(
+                            "Output path escapes wiki directory {}: {}",
+                            canonical_root.display(),
+                            original_out.display()
+                        ),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(TangError::new(
+                    "invalid-argument",
+                    format!(
+                        "Output path escapes wiki directory {}: {}",
+                        canonical_root.display(),
+                        original_out.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(TangError::new(
+            "output",
+            format!(
+                "Output path must reference a file inside wiki directory {}: {}",
+                canonical_root.display(),
+                original_out.display()
+            ),
+        ));
+    }
+    let mut target = canonical_root.to_path_buf();
+    for seg in &parts {
+        target.push(seg);
+    }
+    Ok(target)
+}
+
+fn check_path_not_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(TangError::new(
+            "symlink-refused",
+            format!("Refusing to traverse or write symlink: {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(TangError::new(
+            "output",
+            format!("Cannot inspect {}: {err}", path.display()),
+        )),
+    }
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    let is_abs = path.is_absolute();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !is_abs {
+                    out.push("..");
+                }
+            }
+        }
+    }
+    out
+}
+
+fn draft_filename_slug(
+    room: Option<&str>,
+    has_explicit_title: bool,
+    redacted_title: &str,
+) -> String {
+    if has_explicit_title {
+        let slug = slugify_ascii(redacted_title);
         if !slug.is_empty() {
             return if slug.ends_with("-draft") {
                 slug
@@ -2673,7 +2864,7 @@ fn draft_filename_slug(room: Option<&str>, explicit_title: Option<&str>, title: 
     if let Some(room_name) = room {
         return format!("{room_name}-draft");
     }
-    let slug = slugify_ascii(title);
+    let slug = slugify_ascii(redacted_title);
     if slug.is_empty() {
         "tang-draft".to_string()
     } else if slug.ends_with("-draft") {

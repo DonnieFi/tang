@@ -93,7 +93,7 @@ Usage:
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
   tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
   tang wiki lint [--wiki DIR] [--mode karpathy|obsidian] [--strict-orphans] [--database PATH] [--config PATH] [--json]
-  tang wiki draft (ROOM | --sources TARGET...) [--title TITLE] [--out PATH] [--wiki DIR] [--database PATH] [--json]
+  tang wiki draft (ROOM | --sources TARGET...) [--title TITLE] [--out PATH] [--wiki DIR] [--force] [--database PATH] [--json]
   tang purge --all --yes
 
 Recall searches the global catalog and does not open native logs. Search reads
@@ -1521,7 +1521,7 @@ Usage:
   tang wiki sync [--wiki DIR] [--database PATH] [--config PATH] [--json]
   tang wiki queue [--wiki DIR] [--database PATH] [--config PATH] [--limit N] [--project WING] [--json]
   tang wiki lint [--wiki DIR] [--mode karpathy|obsidian] [--strict-orphans] [--database PATH] [--config PATH] [--json]
-  tang wiki draft (ROOM | --sources TARGET...) [--title TITLE] [--out PATH] [--wiki DIR] [--database PATH] [--json]
+  tang wiki draft (ROOM | --sources TARGET...) [--title TITLE] [--out PATH] [--wiki DIR] [--force] [--database PATH] [--json]
 
 Notes:
   - `tang wiki sync` and `tang wiki lint` are strictly read-only on wiki Markdown files.
@@ -1940,6 +1940,7 @@ struct BundleCliFlags {
     wiki: Option<PathBuf>,
     config: Option<PathBuf>,
     database: Option<PathBuf>,
+    force: bool,
     json: bool,
     help: bool,
 }
@@ -1981,6 +1982,8 @@ fn parse_bundle_cli_flags(args: &[String], allow_wiki_opts: bool) -> Result<Bund
         } else if allow_wiki_opts && flag_matches(arg, "--config") {
             let value = flag_value(args, &mut index, "--config")?.expect("matched --config");
             flags.config = Some(PathBuf::from(value));
+        } else if allow_wiki_opts && flag_matches(arg, "--force") {
+            flags.force = true;
         } else if arg.starts_with('-') {
             return Err(TangError::new(
                 "unknown-flag",
@@ -2040,7 +2043,7 @@ fn export_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
             let database = flags.database.unwrap_or_else(global_index_path);
             let bundle = crate::rooms::build_export_bundle(&database, &selection)?;
             if let Some(ref out_path) = flags.out {
-                crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None)?;
+                crate::rooms::write_output_no_symlink(out_path, &bundle.markdown, None, true)?;
             }
             if flags.json {
                 writeln!(
@@ -2091,6 +2094,7 @@ fn wiki_draft_command(args: &[String], stdout: &mut dyn Write) -> Result<()> {
         out_path: flags.out,
         wiki_dir,
         database_path,
+        force: flags.force,
     })?;
 
     if flags.json {
